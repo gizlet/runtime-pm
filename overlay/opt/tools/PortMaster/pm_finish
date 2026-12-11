@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Standalone GizletOS pm_finish cleanup helper.
+
+for name in gptokeyb2 gptokeyb; do
+    if command -v pkill >/dev/null 2>&1; then
+        pkill -TERM -x "$name" 2>/dev/null || :
+    fi
+done
+if [ -n "${CUR_TTY:-}" ] && [ -w "${CUR_TTY:-}" ]; then
+    printf '\033c' > "$CUR_TTY" 2>/dev/null || :
+fi
+exit 0

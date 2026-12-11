@@ -1,0 +1,125 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# PortMaster common helper functions for GizletOS.
+
+if [ -n "${PM_FUNCS_VERSION:-}" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+export PM_FUNCS_VERSION=5
+export PM_SCRIPTNAME="$(basename "${PM_SCRIPTNAME:-$0}")"
+export PM_PORTNAME="${PM_PORTNAME:-${PM_SCRIPTNAME%.sh}}"
+export PM_VERSION="$(cat "${controlfolder:-/opt/tools/PortMaster}/version" 2>/dev/null || echo "2026.12.11-gizlet")"
+export PM_RESOURCE_DIR="${controlfolder:-/opt/tools/PortMaster}/resources"
+export PM_CAN_MOUNT="${PM_CAN_MOUNT:-Y}"
+
+if [ "${PORT_32BIT:-N}" = "Y" ]; then
+    PM_LIBRARY_PATH="${controlfolder}/libs.armhf:${controlfolder}/libs.aarch64"
+else
+    PM_LIBRARY_PATH="${controlfolder}/libs.aarch64:${controlfolder}/libs.armhf"
+fi
+export PM_LIBRARY_PATH
+case ":${LD_LIBRARY_PATH:-}:" in
+    *":${PM_LIBRARY_PATH}:"*) ;;
+    *) export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$PM_LIBRARY_PATH" ;;
+esac
+
+bind_directories() {
+    local dst="$1" src="$2"
+    if [ "$PM_CAN_MOUNT" = "Y" ]; then
+        [ -L "$dst" ] && rm -f "$dst"
+        if [ -d "$src" ]; then
+            mkdir -p "$dst"
+            ${ESUDO:-} umount "$dst" 2>/dev/null || true
+            ${ESUDO:-} mount --bind "$src" "$dst"
+        else
+            echo "bind_directories: missing source directory $src" >&2
+            return 1
+        fi
+    else
+        rm -rf "$dst"
+        ln -sf "$src" "$dst"
+    fi
+}
+
+bind_files() {
+    local dst="$1" src="$2"
+    if [ "$PM_CAN_MOUNT" = "Y" ]; then
+        [ -L "$dst" ] && rm -f "$dst"
+        if [ -f "$src" ]; then
+            mkdir -p "$(dirname "$dst")"
+            touch "$dst"
+            ${ESUDO:-} umount "$dst" 2>/dev/null || true
+            ${ESUDO:-} mount --bind "$src" "$dst"
+        else
+            echo "bind_files: missing source file $src" >&2
+            return 1
+        fi
+    else
+        rm -f "$dst"
+        ln -sf "$src" "$dst"
+    fi
+}
+
+pm_begin_splash() {
+    :
+}
+
+pm_end_splash() {
+    :
+}
+
+pm_message_close() {
+    :
+}
+
+pm_message_end() {
+    :
+}
+
+pm_message() {
+    local msg="${1:-}"
+    if [ "$msg" = "--text" ] && [ $# -ge 2 ]; then
+        msg="$2"
+    fi
+    [ -n "$msg" ] && printf '[PortMaster] %s\n' "$msg"
+}
+
+pm_show_error() {
+    local msg="${1:-}"
+    if [ "$msg" = "--text" ] && [ $# -ge 2 ]; then
+        msg="$2"
+    fi
+    [ -n "$msg" ] && printf '[PortMaster ERROR] %s\n' "$msg" >&2
+}
+
+pm_gptokeyb_finish() {
+    local killed=0 pid=""
+    for name in gptokeyb2 gptokeyb; do
+        if command -v pkill >/dev/null 2>&1; then
+            if pkill -TERM -x "$name" 2>/dev/null; then
+                killed=1
+            fi
+        fi
+    done
+    if [ "$killed" -eq 1 ]; then
+        sleep 0.2
+        for name in gptokeyb2 gptokeyb; do
+            pkill -KILL -x "$name" 2>/dev/null || true
+        done
+    fi
+}
+
+pm_platform_helper() {
+    if [ -x "${controlfolder:-/opt/tools/PortMaster}/pm_platform_helper" ]; then
+        "${controlfolder:-/opt/tools/PortMaster}/pm_platform_helper" "$@"
+    fi
+}
+
+pm_finish() {
+    pm_gptokeyb_finish
+    pm_message_end
+    if [ -x "${controlfolder:-/opt/tools/PortMaster}/pm_finish" ]; then
+        "${controlfolder:-/opt/tools/PortMaster}/pm_finish" "$@"
+    fi
+}

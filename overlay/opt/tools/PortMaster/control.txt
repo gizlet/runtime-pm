@@ -1,0 +1,38 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Standard PortMaster control environment for GizletOS.
+
+export directory="pm"
+export controlfolder="${controlfolder:-/opt/tools/PortMaster}"
+export CUR_TTY="${CUR_TTY:-/dev/tty0}"
+export ESUDO=""
+export ESUDOKILL="-1"
+export ESUDOKILL2="-1"
+export DEVICE_ARCH="aarch64"
+export CFW_NAME="GizletOS"
+export HOTKEY="${HOTKEY:-guide}"
+export raloc="${raloc:-/usr/bin}"
+export raconf="${raconf:-}"
+export PM_CAN_MOUNT="Y"
+
+export SDL_GAMECONTROLLERCONFIG_FILE="${SDL_GAMECONTROLLERCONFIG_FILE:-/tmp/gamecontrollerdb.txt}"
+export SDLDBFILE="$SDL_GAMECONTROLLERCONFIG_FILE"
+export SDLDBUSERFILE="${HOME:-/home/pm}/.config/SDL-GameControllerDB/gamecontrollerdb.txt"
+
+[ -f "$controlfolder/device_info.txt" ] && source "$controlfolder/device_info.txt"
+[ -f "$controlfolder/funcs.txt" ] && source "$controlfolder/funcs.txt"
+[ -f "$controlfolder/mod_GizletOS.txt" ] && source "$controlfolder/mod_GizletOS.txt"
+
+export GPTOKEYB="$controlfolder/gptokeyb2"
+export GPTOKEYB2="env LD_PRELOAD=$controlfolder/libinterpose.${DEVICE_ARCH}.so $controlfolder/gptokeyb2"
+
+get_controls() {
+    export ANALOGSTICKS="${ANALOGSTICKS:-2}"
+    export LOWRES="${LOWRES:-N}"
+    export param_device="${param_device:-r36s}"
+    export DEVICE="${DEVICE:-19000000010000008811000088010000}"
+
+    if [ -f "$controlfolder/mod_GizletOS.txt" ]; then
+        source "$controlfolder/mod_GizletOS.txt"
+    fi
+}

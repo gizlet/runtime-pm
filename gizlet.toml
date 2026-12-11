@@ -1,0 +1,23 @@
+id = "io.gizlet.runtime-pm"
+name = "PortMaster Runtime"
+version = "0.1.0"
+kind = "runtime"
+description = "Shared PortMaster runtime layer for Gizlet OS: pm container runner, $controlfolder compatibility suite, gptokeyb2, and gl4es."
+color = "#2E3B4E"
+license = "MIT"
+runtime = 1
+
+[names]
+zh-CN = "PortMaster 运行时"
+
+[descriptions]
+zh-CN = "Gizlet OS 的共享 PortMaster 运行时基础层：包含 pm 容器启动器、$controlfolder 兼容套件、gptokeyb2 与 gl4es。"
+
+[links]
+website = "https://github.com/gizlet/runtime-pm"
+
+[[packages]]
+target = "aarch64-unknown-linux-gnu"
+tier = "lite"
+entry = "bin/pm"
+rootfs = "runtime.sqfs"

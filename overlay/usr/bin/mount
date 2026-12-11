@@ -1,0 +1,116 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# GizletOS mount shim: when a PortMaster script mounts a *.squashfs engine
+# runtime (or an entry under /opt/tools/PortMaster/libs or /run/pm/runtimes),
+# bind-mounts the pre-mounted engine runtime from /run/pm/runtimes/<name> inside
+# the private mount namespace. All other mounts delegate to /usr/bin/mount.real.
+set -eu
+
+REAL_MOUNT=/usr/bin/mount.real
+if [ ! -x "$REAL_MOUNT" ]; then
+    REAL_MOUNT=/bin/mount.real
+fi
+
+resolve_runtime_dir() {
+    local src="$1" base="" target=""
+    base="${src##*/}"
+    if [ -d "/run/pm/runtimes/$base" ]; then
+        printf '%s\n' "/run/pm/runtimes/$base"
+        return 0
+    fi
+    if [ -f "/opt/tools/PortMaster/libs/$base" ]; then
+        IFS= read -r target < "/opt/tools/PortMaster/libs/$base" || target=""
+        if [ -n "$target" ] && [ -d "$target" ]; then
+            printf '%s\n' "$target"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+want_rw=0
+src=""
+dst=""
+pos_count=0
+skip_next=0
+after_dashdash=0
+prev_flag=""
+
+for arg in "$@"; do
+    if [ "$skip_next" -eq 1 ]; then
+        if [ "$prev_flag" = "-o" ] || [ "$prev_flag" = "--options" ]; then
+            case ",$arg," in
+                *,rw,*) want_rw=1 ;;
+            esac
+        fi
+        skip_next=0
+        continue
+    fi
+    if [ "$after_dashdash" -eq 0 ]; then
+        case "$arg" in
+            -t|-o|-L|-U|--types|--options|--source|--target|--target-prefix)
+                prev_flag="$arg"
+                skip_next=1
+                continue
+                ;;
+            -o*)
+                case ",${arg#-o}," in
+                    *,rw,*) want_rw=1 ;;
+                esac
+                continue
+                ;;
+            --options=*)
+                case ",${arg#--options=}," in
+                    *,rw,*) want_rw=1 ;;
+                esac
+                continue
+                ;;
+            --)
+                after_dashdash=1
+                continue
+                ;;
+            -*)
+                continue
+                ;;
+        esac
+    fi
+    pos_count=$((pos_count + 1))
+    if [ "$pos_count" -eq 1 ]; then
+        src="$arg"
+    elif [ "$pos_count" -eq 2 ]; then
+        dst="$arg"
+    fi
+done
+
+if [ "$pos_count" -ge 2 ]; then
+    is_runtime=0
+    case "$src" in
+        *.squashfs|*.sqfs|*.squash|/opt/tools/PortMaster/libs/*|/run/pm/runtimes/*)
+            is_runtime=1
+            ;;
+    esac
+    if [ "$is_runtime" -eq 1 ]; then
+        if resolved="$(resolve_runtime_dir "$src")"; then
+            mkdir -p "$dst"
+            "$REAL_MOUNT" --bind "$resolved" "$dst"
+            if [ "$want_rw" -eq 0 ]; then
+                "$REAL_MOUNT" -o remount,bind,ro "$dst" 2>/dev/null || true
+            fi
+            exit 0
+        fi
+        case "$src" in
+            /opt/tools/PortMaster/libs/*|/run/pm/runtimes/*)
+                printf 'mount: runtime %s is not mounted under /run/pm/runtimes\n' "$src" >&2
+                exit 32
+                ;;
+            *)
+                if [ ! -f "$src" ]; then
+                    printf 'mount: runtime %s is not mounted under /run/pm/runtimes\n' "$src" >&2
+                    exit 32
+                fi
+                ;;
+        esac
+    fi
+fi
+
+exec "$REAL_MOUNT" "$@"

@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Standalone GizletOS pm_platform_helper hook invoked prior to game exec.
+exit 0
