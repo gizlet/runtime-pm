@@ -18,7 +18,16 @@ gzl=$(readlink -f -- "$1")
 . "$project/upstream.env"
 
 work=$(mktemp -d)
+created_profiles_dir=0
+created_profile_marker=0
 cleanup() {
+    if [ "$created_profile_marker" -eq 1 ]; then
+        rm -f /data/profiles/.pm_smoke_keep
+    fi
+    if [ "$created_profiles_dir" -eq 1 ]; then
+        rmdir /data/profiles 2>/dev/null || true
+        rmdir /data 2>/dev/null || true
+    fi
     rm -rf --one-file-system "$work"
 }
 trap cleanup EXIT
@@ -358,5 +367,28 @@ wait "$pm_pid" || status=$?
 if pgrep -f "hang.sh" >/dev/null 2>&1; then
     fail "hang.sh survived after pm exited"
 fi
+
+step "Verify setup failure after host bind mounts does not touch host files"
+if [ ! -d /data/profiles ]; then
+    mkdir -p /data/profiles
+    created_profiles_dir=1
+fi
+printf 'keep-me\n' > /data/profiles/.pm_smoke_keep
+created_profile_marker=1
+
+fail_save=$work/fail_save
+mkdir -p "$fail_save/upper"
+printf '#!/bin/sh\nexit 0\n' > "$fail_save/upper/run.sh"
+chmod 0755 "$fail_save/upper/run.sh"
+
+# Force OverlayFS mount failure (lowerdir == upperdir) AFTER /dev and /data/profiles bind.
+if GIZLET_APP_ID="io.gizlet.fail_cleanup" \
+    GIZLET_RUNTIME_1="$rt1" \
+    GIZLET_RUNNER_ROOT="$rootfs" \
+    "$pkg/bin/pm" run --dir="$fail_save/upper" --entry="run.sh" --save="$fail_save" 2>/dev/null; then
+    fail "expected pm run with overlapping lowerdir/upperdir to fail"
+fi
+[ "$(cat /data/profiles/.pm_smoke_keep)" = "keep-me" ] || fail "cleanup touched /data/profiles!"
+[ -c /dev/null ] || fail "cleanup affected /dev!"
 
 echo "smoke-test.sh: all checks passed"

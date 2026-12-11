@@ -618,6 +618,16 @@ mod linux {
         }
         drop(_liveness_guard);
 
+        // Create the private mount namespace inside PID 1 so the outer runner's
+        // mount namespace never sees bind mounts (e.g. /dev, /data/profiles) and
+        // PID 1 exit tears down all container mounts before cleanup runs.
+        if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+            return Err(format!(
+                "unshare(CLONE_NEWNS): {}",
+                io::Error::last_os_error()
+            ));
+        }
+
         make_slave_rec(Path::new("/"))?;
 
         if let Some(runner_root) = &cfg.env.runner_root {
@@ -906,6 +916,15 @@ mod linux {
         }
     }
 
+    fn remove_session_dir(session_dir: &Path) {
+        if let Ok(mountinfo) = fs::read_to_string("/proc/self/mountinfo") {
+            if !collect_mount_subtree(&mountinfo, session_dir).is_empty() {
+                return;
+            }
+        }
+        let _ = fs::remove_dir_all(session_dir);
+    }
+
     /// Runs the PortMaster port inside private mount and PID namespaces with OverlayFS.
     pub fn run_container(cfg: &RunConfig) -> Result<i32, String> {
         if !cfg.dir.is_dir() {
@@ -994,22 +1013,22 @@ mod linux {
         fs::create_dir_all(&staging_root)
             .map_err(|e| format!("create staging dir {}: {e}", staging_root.display()))?;
 
-        if unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWPID) } != 0 {
+        if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
             let err = io::Error::last_os_error();
-            let _ = fs::remove_dir_all(&session_dir);
-            return Err(format!("unshare(CLONE_NEWNS | CLONE_NEWPID): {err}"));
+            remove_session_dir(&session_dir);
+            return Err(format!("unshare(CLONE_NEWPID): {err}"));
         }
 
         let signals = SignalMonitor::install()?;
         let (liveness_rfd, liveness_wfd) = create_liveness_pipe().inspect_err(|_| {
-            let _ = fs::remove_dir_all(&session_dir);
+            remove_session_dir(&session_dir);
         })?;
         let child_ns_pid = unsafe { libc::fork() };
         if child_ns_pid < 0 {
             let err = io::Error::last_os_error();
             let _ = unsafe { libc::close(liveness_rfd) };
             let _ = unsafe { libc::close(liveness_wfd) };
-            let _ = fs::remove_dir_all(&session_dir);
+            remove_session_dir(&session_dir);
             return Err(format!("fork PID 1: {err}"));
         }
         if child_ns_pid == 0 {
@@ -1041,7 +1060,10 @@ mod linux {
             let waited = unsafe { libc::waitpid(child_ns_pid, &mut status, libc::WNOHANG) };
             if waited < 0 {
                 let err = io::Error::last_os_error();
-                let _ = fs::remove_dir_all(&session_dir);
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                remove_session_dir(&session_dir);
                 return Err(format!("waitpid: {err}"));
             }
             if waited == child_ns_pid {
@@ -1055,7 +1077,7 @@ mod linux {
             }
         };
 
-        let _ = fs::remove_dir_all(&session_dir);
+        remove_session_dir(&session_dir);
         Ok(exit_code)
     }
 }
