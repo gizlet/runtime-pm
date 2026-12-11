@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: MIT
 # PortMaster common helper functions for GizletOS.
 
-if [ -n "${PM_FUNCS_VERSION:-}" ]; then
+if [ -n "${_PM_FUNCS_SOURCED:-}" ] && command -v bind_directories >/dev/null 2>&1; then
     return 0 2>/dev/null || exit 0
 fi
+_PM_FUNCS_SOURCED=1
 
 export PM_FUNCS_VERSION=5
 export PM_SCRIPTNAME="$(basename "${PM_SCRIPTNAME:-$0}")"

@@ -58,7 +58,7 @@ step "Unpack runtime.sqfs and assert zero duplicate system libraries"
 rootfs=$work/rootfs
 unsquashfs -q -d "$rootfs" "$pkg/runtime.sqfs"
 
-forbidden=$(find "$rootfs" \( -type f -o -type l \) \( \
+forbidden=$(find "$rootfs" -not -path '*/var/lib/dpkg/*' \( \( \( -type f -o -type l \) \( \
     -name 'libc.so*' -o -name 'ld-linux-aarch64.so*' -o \
     -name 'libm.so*' -o -name 'libmvec.so*' -o -name 'libpthread.so*' -o \
     -name 'libdl.so*' -o -name 'librt.so*' -o -name 'libresolv.so*' -o \
@@ -70,7 +70,7 @@ forbidden=$(find "$rootfs" \( -type f -o -type l \) \( \
     -name 'libglapi*' -o -name 'libLLVM*' -o \
     -name 'libasound*' -o -name 'libSDL2*' -o -name 'libSDL3*' -o -name 'libSDL*' -o \
     -name 'ldconfig' -o -name 'getconf' -o -name 'localedef' \
-\) -o -type d -name 'dri' -o -type d -name 'gconv' -o -type d -name 'alsa-lib')
+\) \) -o -type d -name 'dri' -o -type d -name 'gconv' -o -type d -name 'alsa-lib' \))
 [ -z "$forbidden" ] || fail "duplicate system libraries found in runtime.sqfs: $forbidden"
 
 for req in \
@@ -237,6 +237,12 @@ printf 'modified-in-overlay\n' > "$GAMEDIR/ro_file.txt"
 printf 'new-file-in-overlay\n' > "$GAMEDIR/created.txt"
 printf 'save-marker\n' > "$GIZLET_SAVE_DIR/marker.txt"
 printf 'home-marker\n' > "$HOME/home_probe.txt"
+
+# Verify re-sourcing control.txt / funcs.txt in a child shell defines helper functions.
+bash -c 'source "$controlfolder/funcs.txt" && declare -F bind_directories >/dev/null' || {
+    echo "child shell funcs.txt sourcing failed" >&2
+    exit 1
+}
 
 pm_message "smoke ok"
 pm_platform_helper "$GAMEDIR/smoke_entry.sh"
