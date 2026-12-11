@@ -105,6 +105,9 @@ mkdir -p "$rt1/lib" "$rt1/share/fonts"
 for d in "$rt1_raw/usr/lib/aarch64-linux-gnu" "$rt1_raw/lib/aarch64-linux-gnu"; do
     [ -d "$d" ] && cp -a "$d/." "$rt1/lib/"
 done
+if [ -d "$rt1_raw/usr/lib/aarch64-linux-gnu/pulseaudio" ]; then
+    cp -a "$rt1_raw/usr/lib/aarch64-linux-gnu/pulseaudio/"*.so* "$rt1/lib/" 2>/dev/null || true
+fi
 if [ ! -e "$rt1/lib/ld-linux-aarch64.so.1" ]; then
     for cand in "$rt1_raw/lib/ld-linux-aarch64.so.1" "$rt1_raw/usr/lib/ld-linux-aarch64.so.1" "$rt1/lib/ld-linux-aarch64.so.1"; do
         [ -e "$cand" ] && cp -a "$cand" "$rt1/lib/ld-linux-aarch64.so.1" && break
@@ -119,7 +122,9 @@ for elf in \
     "$rootfs/usr/bin/xdelta3" "$rootfs/usr/bin/mount.real" "$rootfs/usr/bin/umount" \
     "$rootfs/opt/tools/PortMaster/gptokeyb2" \
     "$rootfs/opt/tools/PortMaster/libinterpose.aarch64.so" \
-    "$rootfs/usr/lib/gl4es/libGL.so.1"; do
+    "$rootfs/usr/lib/gl4es/libGL.so.1" \
+    "$rt1/lib/libSDL2-2.0.so.0" \
+    "$rt1/lib/libSDL3.so.0"; do
     out=$("$rt1/lib/ld-linux-aarch64.so.1" --library-path "$lib_path" --list "$elf" 2>&1) || {
         echo "$out" >&2
         fail "dynamic link failed for $elf"
@@ -276,6 +281,44 @@ PATH="$mock_bin:$PATH" \
     GIZLET_RUNTIME_1="$rt1" \
     GIZLET_RUNTIMES_JSON="$runtimes_json" \
     "$pkg/bin/pm" run --dir="$port" --entry="smoke_entry.sh" --save="$save2" -- --smoke-arg
+
+# Test 3: Unchanged PortMaster launcher overriding GAMEDIR="/$directory/ports/<port>".
+unmod_port=$work/unmodified_pkg
+unmod_save=$work/unmodified_save
+mkdir -p "$unmod_port/unmodified_port" "$unmod_save"
+printf 'port-asset\n' > "$unmod_port/unmodified_port/game_data.bin"
+cat > "$unmod_port/Launch Unmodified.sh" <<'EOF'
+#!/bin/bash
+XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+if [ -d "/opt/system/Tools/PortMaster/" ]; then
+    controlfolder="/opt/system/Tools/PortMaster"
+elif [ -d "/opt/tools/PortMaster/" ]; then
+    controlfolder="/opt/tools/PortMaster"
+elif [ -d "/roms/ports/PortMaster/" ]; then
+    controlfolder="/roms/ports/PortMaster"
+else
+    controlfolder="/roms/ports/PortMaster"
+fi
+source "$controlfolder/control.txt"
+[ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"
+get_controls
+GAMEDIR="/$directory/ports/unmodified_port"
+cd "$GAMEDIR"
+[ -f "$GAMEDIR/game_data.bin" ] || { echo "missing game_data.bin in $GAMEDIR" >&2; exit 1; }
+printf 'unmodified-ok\n' > "$GAMEDIR/wrote.txt"
+pm_finish
+EOF
+chmod 0755 "$unmod_port/Launch Unmodified.sh"
+chmod -R a-w "$unmod_port"
+
+PATH="$mock_bin:$PATH" \
+    GIZLET_APP_ID="io.portmaster.unmodified-alias" \
+    GIZLET_RUNTIME_1="$rt1" \
+    GIZLET_RUNNER_ROOT="$rootfs" \
+    "$pkg/bin/pm" run --dir="$unmod_port" --entry="Launch Unmodified.sh" --save="$unmod_save"
+
+[ ! -e "$unmod_port/unmodified_port/wrote.txt" ] || fail "unmodified launcher mutated lowerdir"
+[ "$(cat "$unmod_save/upper/unmodified_port/wrote.txt")" = "unmodified-ok" ] || fail "unmodified launcher OverlayFS upper missing write"
 
 step "Verify SIGTERM propagation and full PID-namespace / process-tree cleanup"
 chmod u+w "$port"

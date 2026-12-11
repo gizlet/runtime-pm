@@ -13,7 +13,7 @@ pub use linux::run_container;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use crate::cli::{is_safe_segment, RunConfig};
+    use crate::cli::{derive_port_aliases, is_safe_segment, RunConfig};
     use crate::runtime::{
         build_container_env, build_overlay_options, collect_mount_subtree, container_entry,
         container_gamedir, is_image_mount_name, VfsMountFlags, CONTAINER_PM_LIBS_DIR,
@@ -651,17 +651,13 @@ mod linux {
         let proc_target = staging_root.join("proc");
         fs::create_dir_all(&proc_target)
             .map_err(|e| format!("mkdir {}: {e}", proc_target.display()))?;
-        if mount_call(
+        mount_call(
             Some("proc"),
             &proc_target,
             Some("proc"),
             libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
             None,
-        )
-        .is_err()
-        {
-            mount_bind_path(Path::new("/proc"), &proc_target, true)?;
-        }
+        )?;
 
         // Bind /sys (non-recursive first so kernel submounts never fail remount_ro,
         // falling back to rbind if needed) and /dev, /run/udev, /data/profiles, /media, /mnt.
@@ -830,6 +826,31 @@ mod linux {
             libc::MS_NOSUID | libc::MS_NODEV,
             Some(&overlay_opts),
         )?;
+
+        let script_head = fs::read(cfg.dir.join(&cfg.entry)).ok().map(|bytes| {
+            let cap = bytes.len().min(32 * 1024);
+            String::from_utf8_lossy(&bytes[..cap]).into_owned()
+        });
+        let ports_dir = staging_root.join("pm/ports");
+        for alias in derive_port_aliases(
+            cfg.env.app_id.as_deref(),
+            &cfg.dir,
+            &cfg.entry,
+            script_head.as_deref(),
+            &cfg.game_name,
+        ) {
+            let alias_path = ports_dir.join(&alias);
+            if alias_path.symlink_metadata().is_ok() {
+                continue;
+            }
+            let link_target = if gamedir_target.join(&alias).is_dir() {
+                format!("{}/{}", cfg.game_name, alias)
+            } else {
+                cfg.game_name.clone()
+            };
+            std::os::unix::fs::symlink(&link_target, &alias_path)
+                .map_err(|e| format!("symlink {} -> {}: {e}", alias_path.display(), link_target))?;
+        }
 
         let save_target = staging_root.join("pm/save");
         fs::create_dir_all(&save_target)

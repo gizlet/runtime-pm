@@ -119,6 +119,87 @@ pub fn derive_game_name(app_id: Option<&str>, dir: &Path) -> String {
     sanitize_game_name(candidate)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn push_alias(out: &mut Vec<String>, raw: &str, game_name: &str) {
+    let trimmed = raw.trim();
+    if trimmed != game_name && is_safe_segment(trimmed) && !out.iter().any(|x| x == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+/// Extracts port directory names referenced after `/ports/` in a PortMaster launch script.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn extract_script_port_aliases(script: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in script.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut rest = trimmed;
+        while let Some(idx) = rest.find("/ports/") {
+            let prefix = &rest[..idx];
+            let quoted = prefix
+                .chars()
+                .rev()
+                .take_while(|c| !matches!(c, '=' | ';' | '\n'))
+                .any(|c| matches!(c, '"' | '\''));
+            let after = &rest[idx + "/ports/".len()..];
+            let end = after
+                .find(|c: char| {
+                    matches!(
+                        c,
+                        '/' | '"' | '\'' | '\\' | '$' | '`' | ';' | '#' | ')' | '\r' | '\n'
+                    ) || (!quoted && c.is_ascii_whitespace())
+                })
+                .unwrap_or(after.len());
+            let candidate = after[..end].trim();
+            if is_safe_segment(candidate) && !found.iter().any(|x| x == candidate) {
+                found.push(candidate.to_string());
+            }
+            rest = &after[end..];
+        }
+    }
+    found
+}
+
+/// Derives symlink alias names under `/pm/ports/` so unmodified PortMaster scripts
+/// setting `GAMEDIR=/$directory/ports/<port>` resolve to the mounted OverlayFS root.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn derive_port_aliases(
+    app_id: Option<&str>,
+    dir: &Path,
+    entry: &str,
+    entry_script: Option<&str>,
+    game_name: &str,
+) -> Vec<String> {
+    let mut aliases = Vec::new();
+    if let Some(id) = app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rest) = id.strip_prefix("io.portmaster.") {
+            push_alias(&mut aliases, rest, game_name);
+            push_alias(&mut aliases, &sanitize_game_name(rest), game_name);
+        }
+        if let Some((_, last)) = id.rsplit_once('.') {
+            push_alias(&mut aliases, last, game_name);
+            push_alias(&mut aliases, &sanitize_game_name(last), game_name);
+        }
+    }
+    if let Some(name) = dir.file_name().and_then(|s| s.to_str()) {
+        if !matches!(name, "" | "payload" | "root" | "app" | "current") {
+            push_alias(&mut aliases, name, game_name);
+        }
+    }
+    if let Some((first, _)) = entry.split_once('/') {
+        push_alias(&mut aliases, first, game_name);
+    }
+    if let Some(script) = entry_script {
+        for name in extract_script_port_aliases(script) {
+            push_alias(&mut aliases, &name, game_name);
+        }
+    }
+    aliases
+}
+
 /// Parses and validates `GIZLET_RUNTIMES_JSON`.
 pub fn parse_runtimes_json(raw: Option<&str>) -> Result<Vec<EngineRuntime>, String> {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -383,6 +464,35 @@ mod tests {
             "my-port"
         );
         assert_eq!(derive_game_name(None, Path::new("/...")), "port");
+    }
+
+    #[test]
+    fn derives_port_aliases_for_unmodified_portmaster_scripts() {
+        let script = r#"
+#!/bin/bash
+# GAMEDIR="/roms/ports/ignored-comment"
+source $controlfolder/control.txt
+GAMEDIR=/$directory/ports/stardewvalley
+alt_dir="/$directory/ports/Cave Story/gamedata"
+cd "$GAMEDIR"
+"#;
+        let aliases = derive_port_aliases(
+            Some("io.portmaster.stardewvalley"),
+            Path::new("/run/gizlet/mnt/io.portmaster.stardewvalley/payload"),
+            "Launch.sh",
+            Some(script),
+            "io.portmaster.stardewvalley",
+        );
+        assert_eq!(aliases, vec!["stardewvalley", "Cave Story"]);
+
+        let nested = derive_port_aliases(
+            Some("io.portmaster.celeste-classic"),
+            Path::new("/tmp/celeste"),
+            "celeste/Celeste.sh",
+            None,
+            "io.portmaster.celeste-classic",
+        );
+        assert_eq!(nested, vec!["celeste-classic", "celeste"]);
     }
 
     #[test]
