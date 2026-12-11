@@ -1,0 +1,394 @@
+#!/bin/sh
+# ARM64 smoke verification for io.gizlet.runtime-pm:
+#   1. Unpacks .gzl and verifies CHECKSUMS + Schema 3 manifest.json + static bin/pm
+#   2. Unpacks runtime.sqfs and asserts zero duplicate libc6 / Mesa / ALSA / SDL2
+#   3. Pairs runtime.sqfs with a Runtime 1 fixture from Debian forky 20261208T000000Z
+#      and verifies every ELF binary/library resolves all dependencies cleanly
+#   4. Executes `pm run` inside private mount + PID namespaces with OverlayFS,
+#      verifying $controlfolder, mod_GizletOS.txt (gizlet input resolve --sh),
+#      harbourmaster, mount shim, gptokeyb2, gl4es, and SIGTERM process cleanup.
+set -eu
+
+[ $# -eq 1 ] || { echo "usage: $0 FILE.gzl" >&2; exit 2; }
+[ "$(id -u)" -eq 0 ] || { echo "smoke-test.sh must run as root." >&2; exit 2; }
+[ "$(uname -m)" = aarch64 ] || { echo "smoke-test.sh must run on ARM64 Linux." >&2; exit 2; }
+
+project=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+gzl=$(readlink -f -- "$1")
+. "$project/upstream.env"
+
+work=$(mktemp -d)
+created_profiles_dir=0
+created_profile_marker=0
+cleanup() {
+    if [ "$created_profile_marker" -eq 1 ]; then
+        rm -f /data/profiles/.pm_smoke_keep
+    fi
+    if [ "$created_profiles_dir" -eq 1 ]; then
+        rmdir /data/profiles 2>/dev/null || true
+        rmdir /data 2>/dev/null || true
+    fi
+    rm -rf --one-file-system "$work"
+}
+trap cleanup EXIT
+
+step() { printf '==> %s\n' "$*"; }
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+
+step "Unpack .gzl and verify CHECKSUMS & Schema 3 manifest"
+pkg=$work/pkg
+mkdir -p "$pkg"
+python3 -I -m zipfile -e "$gzl" "$pkg"
+chmod 0755 "$pkg/bin/pm"
+(cd "$pkg" && sha256sum --quiet -c CHECKSUMS)
+
+python3 - "$pkg/manifest.json" "$project/gizlet.toml" <<'PY'
+import json, sys, tomllib
+m = json.loads(open(sys.argv[1]).read())
+t = tomllib.loads(open(sys.argv[2]).read())
+assert m["schema"] == 3, m
+assert m["kind"] == "runtime", m
+assert m["id"] == t["id"] == "io.gizlet.runtime-pm", m
+assert m["name"] == t["name"], m
+assert m["version"] == t["version"], m
+assert m["runtime"] == t.get("runtime", 1) == 1, m
+assert m["target"] == "aarch64-unknown-linux-gnu", m
+assert m["tier"] == "lite", m
+assert m["entry"] == "bin/pm", m
+assert m["rootfs"] == "runtime.sqfs", m
+PY
+
+readelf -h "$pkg/bin/pm" | grep -q 'Machine:.*AArch64' || fail "bin/pm is not AArch64 ELF"
+if readelf -l "$pkg/bin/pm" | grep -q 'INTERP'; then
+    fail "bin/pm is not statically linked"
+fi
+
+step "Unpack runtime.sqfs and assert zero duplicate system libraries"
+rootfs=$work/rootfs
+unsquashfs -q -d "$rootfs" "$pkg/runtime.sqfs"
+
+forbidden=$(find "$rootfs" -not -path '*/var/lib/dpkg/*' \( \( \( -type f -o -type l \) \( \
+    -name 'libc.so*' -o -name 'ld-linux-aarch64.so*' -o \
+    -name 'libm.so*' -o -name 'libmvec.so*' -o -name 'libpthread.so*' -o \
+    -name 'libdl.so*' -o -name 'librt.so*' -o -name 'libresolv.so*' -o \
+    -name 'libutil.so*' -o -name 'libanl.so*' -o -name 'libBrokenLocale.so*' -o \
+    -name 'libnss_*.so*' -o -name 'libnsl*.so*' -o -name 'libthread_db*.so*' -o \
+    -name 'libEGL*' -o -name 'libGLES*' -o -name 'libGLX*' -o \
+    -name 'libOpenGL*' -o -name 'libGLdispatch*' -o -name 'libglvnd*' -o \
+    -name 'libgbm*' -o -name 'libdrm*' -o -name 'libgallium*' -o \
+    -name 'libglapi*' -o -name 'libLLVM*' -o \
+    -name 'libasound*' -o -name 'libSDL2*' -o -name 'libSDL3*' -o -name 'libSDL*' -o \
+    -name 'ldconfig' -o -name 'getconf' -o -name 'localedef' \
+\) \) -o -type d -name 'dri' -o -type d -name 'gconv' -o -type d -name 'alsa-lib' \))
+[ -z "$forbidden" ] || fail "duplicate system libraries found in runtime.sqfs: $forbidden"
+
+for req in \
+    bin/pm bin/bash usr/bin/gawk usr/bin/sed usr/bin/grep usr/bin/find \
+    usr/bin/unzip usr/bin/xdelta3 usr/bin/mount usr/bin/mount.real usr/bin/umount \
+    opt/tools/PortMaster/control.txt opt/tools/PortMaster/device_info.txt \
+    opt/tools/PortMaster/mod_GizletOS.txt opt/tools/PortMaster/funcs.txt \
+    opt/tools/PortMaster/pm_platform_helper opt/tools/PortMaster/pm_finish \
+    opt/tools/PortMaster/pm_message opt/tools/PortMaster/harbourmaster \
+    opt/tools/PortMaster/gptokeyb2 opt/tools/PortMaster/libinterpose.aarch64.so \
+    usr/lib/gl4es/libGL.so.1; do
+    [ -e "$rootfs/$req" ] || fail "missing $req in runtime.sqfs"
+done
+
+step "Build Runtime 1 fixture from Debian $DEBIAN_SUITE ($DEBIAN_SNAPSHOT) and verify ELF linking"
+rt1_raw=$work/rt1_raw
+rt1=$work/rt1
+mirror=https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT/
+keyring=/usr/share/keyrings/debian-archive-keyring.gpg
+rt1_pkgs="libc6,libegl1,libegl-mesa0,libgles2,libgbm1,libdrm2,libgl1-mesa-dri,mesa-libgallium,libasound2t64,libsdl2-2.0-0,libevdev2,libstdc++6,libgcc-s1,zlib1g"
+
+mmdebstrap --mode=root --variant=minbase --architectures="$DEBIAN_ARCH" \
+    --aptopt='Acquire::Check-Valid-Until "false"' \
+    --aptopt='Acquire::Retries "8"' \
+    --aptopt='Acquire::http::Timeout "60"' \
+    --aptopt='Acquire::https::Timeout "60"' \
+    --aptopt='APT::Install-Recommends "false"' \
+    --include="$rt1_pkgs" --format=directory "$DEBIAN_SUITE" "$rt1_raw" \
+    "deb [signed-by=$keyring] $mirror $DEBIAN_SUITE main"
+
+mkdir -p "$rt1/lib" "$rt1/share/fonts"
+for d in "$rt1_raw/usr/lib/aarch64-linux-gnu" "$rt1_raw/lib/aarch64-linux-gnu"; do
+    [ -d "$d" ] && cp -a "$d/." "$rt1/lib/"
+done
+if [ -d "$rt1_raw/usr/lib/aarch64-linux-gnu/pulseaudio" ]; then
+    cp -a "$rt1_raw/usr/lib/aarch64-linux-gnu/pulseaudio/"*.so* "$rt1/lib/" 2>/dev/null || true
+fi
+if [ ! -e "$rt1/lib/ld-linux-aarch64.so.1" ]; then
+    for cand in "$rt1_raw/lib/ld-linux-aarch64.so.1" "$rt1_raw/usr/lib/ld-linux-aarch64.so.1" "$rt1/lib/ld-linux-aarch64.so.1"; do
+        [ -e "$cand" ] && cp -a "$cand" "$rt1/lib/ld-linux-aarch64.so.1" && break
+    done
+fi
+[ -f "$rt1/lib/ld-linux-aarch64.so.1" ] || fail "Runtime 1 fixture lacks ld-linux-aarch64.so.1"
+
+lib_path="$rt1/lib:$rootfs/opt/tools/PortMaster:$rootfs/opt/tools/PortMaster/libs.aarch64:$rootfs/usr/lib/gl4es:$rootfs/usr/lib/aarch64-linux-gnu"
+for elf in \
+    "$rootfs/usr/bin/bash" "$rootfs/usr/bin/gawk" "$rootfs/usr/bin/sed" \
+    "$rootfs/usr/bin/grep" "$rootfs/usr/bin/find" "$rootfs/usr/bin/unzip" \
+    "$rootfs/usr/bin/xdelta3" "$rootfs/usr/bin/mount.real" "$rootfs/usr/bin/umount" \
+    "$rootfs/opt/tools/PortMaster/gptokeyb2" \
+    "$rootfs/opt/tools/PortMaster/libinterpose.aarch64.so" \
+    "$rootfs/usr/lib/gl4es/libGL.so.1" \
+    "$rt1/lib/libSDL2-2.0.so.0" \
+    "$rt1/lib/libSDL3.so.0"; do
+    out=$("$rt1/lib/ld-linux-aarch64.so.1" --library-path "$lib_path" --list "$elf" 2>&1) || {
+        echo "$out" >&2
+        fail "dynamic link failed for $elf"
+    }
+    if printf '%s\n' "$out" | grep -q 'not found'; then
+        echo "$out" >&2
+        fail "unresolved library in $elf"
+    fi
+done
+
+step "Smoke test pm run (OverlayFS, Runtime 1 bind, engine runtimes, \$controlfolder, shims)"
+port=$work/my-port
+save=$work/save
+frt=$work/frt
+mock_bin=$work/mock-bin
+mkdir -p "$port" "$save" "$frt/bin" "$mock_bin"
+printf 'original-ro-content\n' > "$port/ro_file.txt"
+printf '#!/bin/sh\necho frt-ok\n' > "$frt/bin/godot"
+chmod 0755 "$frt/bin/godot"
+
+# Mock host gizlet CLI supporting `input resolve --sh`.
+cat > "$mock_bin/gizlet" <<'EOF'
+#!/bin/sh
+if [ "$*" = "input resolve --sh" ]; then
+    cat <<'SH'
+GIZLET_INPUT_VERSION=1
+GIZLET_INPUT_FROM_FILE=0
+GIZLET_SWAP_AB_RESOLVED=1
+GIZLET_GAMEPAD_A=south
+GIZLET_GAMEPAD_B=east
+GIZLET_GAMEPAD_X=north
+GIZLET_GAMEPAD_Y=west
+GIZLET_GAMEPAD_L1=left_shoulder
+GIZLET_GAMEPAD_R1=right_shoulder
+GIZLET_GAMEPAD_L2=left_trigger
+GIZLET_GAMEPAD_R2=right_trigger
+GIZLET_GAMEPAD_SELECT=back
+GIZLET_GAMEPAD_START=start
+GIZLET_GAMEPAD_L3=left_stick
+GIZLET_GAMEPAD_R3=right_stick
+GIZLET_GAMEPAD_UP=dpad_up
+GIZLET_GAMEPAD_DOWN=dpad_down
+GIZLET_GAMEPAD_LEFT=dpad_left
+GIZLET_GAMEPAD_RIGHT=dpad_right
+GIZLET_DEADZONE_LEFT=0.25
+GIZLET_DEADZONE_RIGHT=0.18
+SH
+    exit 0
+fi
+exit 2
+EOF
+chmod 0755 "$mock_bin/gizlet"
+
+cat > "$port/smoke_entry.sh" <<'EOF'
+#!/bin/bash
+set -eu
+
+[ "$1" = "--smoke-arg" ] || { echo "missing passthrough arg: $*" >&2; exit 1; }
+[ "$controlfolder" = "/opt/tools/PortMaster" ] || { echo "bad controlfolder=$controlfolder" >&2; exit 1; }
+[ "$GAMEDIR" = "/pm/ports/io.gizlet.smoke_port" ] || { echo "bad GAMEDIR=$GAMEDIR" >&2; exit 1; }
+[ "$(pwd)" = "$GAMEDIR" ] || { echo "bad pwd=$(pwd)" >&2; exit 1; }
+[ -x /lib/ld-linux-aarch64.so.1 ] || { echo "missing /lib/ld-linux-aarch64.so.1" >&2; exit 1; }
+[ -d /data/device/runtime/1/lib ] || { echo "missing /data/device/runtime/1/lib" >&2; exit 1; }
+
+source "$controlfolder/control.txt"
+[ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"
+get_controls
+
+[ "$directory" = "pm" ] || { echo "bad directory=$directory" >&2; exit 1; }
+[ "$DEVICE_ARCH" = "aarch64" ] || { echo "bad DEVICE_ARCH=$DEVICE_ARCH" >&2; exit 1; }
+[ "$CFW_NAME" = "GizletOS" ] || { echo "bad CFW_NAME=$CFW_NAME" >&2; exit 1; }
+[ "$ESUDO" = "" ] || { echo "bad ESUDO=$ESUDO" >&2; exit 1; }
+[ "$GPTOKEYB" = "/opt/tools/PortMaster/gptokeyb2" ] || { echo "bad GPTOKEYB=$GPTOKEYB" >&2; exit 1; }
+[ "$GIZLET_SWAP_AB_RESOLVED" = "1" ] || { echo "bad swap=$GIZLET_SWAP_AB_RESOLVED" >&2; exit 1; }
+case "$SDL_GAMECONTROLLERCONFIG" in
+    *"a:b0,b:b1,"*) ;;
+    *) echo "SDL_GAMECONTROLLERCONFIG missing swapped A/B: $SDL_GAMECONTROLLERCONFIG" >&2; exit 1 ;;
+esac
+[ -n "$DISPLAY_WIDTH" ] && [ -n "$DISPLAY_HEIGHT" ] || { echo "missing display dims" >&2; exit 1; }
+
+# Verify gptokeyb2 executes cleanly against Runtime 1 SDL2 + libinterpose.aarch64.so.
+gptk_ver=$($GPTOKEYB -v)
+echo "$gptk_ver" | grep -q "gptokeyb2" || { echo "unexpected gptokeyb2 -v: $gptk_ver" >&2; exit 1; }
+$GPTOKEYB2 -v | grep -q "gptokeyb2" || { echo "GPTOKEYB2 failed" >&2; exit 1; }
+
+# Verify gl4es helper sets LIBGL_* and /usr/lib/gl4es on LD_LIBRARY_PATH.
+source "$controlfolder/libgl_${CFW_NAME}.txt"
+[ "$LIBGL_ES" = "2" ] || { echo "LIBGL_ES=$LIBGL_ES" >&2; exit 1; }
+case ":$LD_LIBRARY_PATH:" in
+    *:/usr/lib/gl4es:*) ;;
+    *) echo "LD_LIBRARY_PATH missing /usr/lib/gl4es: $LD_LIBRARY_PATH" >&2; exit 1 ;;
+esac
+
+# Verify harbourmaster offline shim.
+"$controlfolder/harbourmaster" --quiet --no-check runtime_check frt_3.5.2.squashfs
+if "$controlfolder/harbourmaster" --quiet --no-check runtime_check nonexistent_9.9.squashfs 2>/dev/null; then
+    echo "harbourmaster unexpectedly succeeded on missing runtime" >&2
+    exit 1
+fi
+
+# Verify $controlfolder/libs/<mount_name> and mount shim bind-mounting.
+[ -f "$controlfolder/libs/frt_3.5.2.squashfs" ] || { echo "missing libs/frt_3.5.2.squashfs" >&2; exit 1; }
+mkdir -p "$GAMEDIR/rt_mnt"
+mount "$controlfolder/libs/frt_3.5.2.squashfs" "$GAMEDIR/rt_mnt"
+[ "$("$GAMEDIR/rt_mnt/bin/godot")" = "frt-ok" ] || { echo "engine runtime bind mount failed" >&2; exit 1; }
+if touch "$GAMEDIR/rt_mnt/ro_test" 2>/dev/null; then
+    echo "engine runtime mount should be read-only" >&2
+    exit 1
+fi
+umount "$GAMEDIR/rt_mnt"
+
+# Verify OverlayFS keeps lowerdir read-only while persisting writes in upper.
+[ "$(cat "$GAMEDIR/ro_file.txt")" = "original-ro-content" ] || { echo "lowerdir unreadable" >&2; exit 1; }
+printf 'modified-in-overlay\n' > "$GAMEDIR/ro_file.txt"
+printf 'new-file-in-overlay\n' > "$GAMEDIR/created.txt"
+printf 'save-marker\n' > "$GIZLET_SAVE_DIR/marker.txt"
+printf 'home-marker\n' > "$HOME/home_probe.txt"
+
+# Verify re-sourcing control.txt / funcs.txt in a child shell defines helper functions.
+bash -c 'source "$controlfolder/funcs.txt" && declare -F bind_directories >/dev/null' || {
+    echo "child shell funcs.txt sourcing failed" >&2
+    exit 1
+}
+
+pm_message "smoke ok"
+pm_platform_helper "$GAMEDIR/smoke_entry.sh"
+pm_finish
+EOF
+chmod 0755 "$port/smoke_entry.sh"
+chmod -R a-w "$port"
+
+runtimes_json="[{\"id\":\"io.gizlet.runtime-frt\",\"mount_names\":[\"frt_3.5.2.squashfs\"],\"path\":\"$frt\"}]"
+
+# Test 1: Runner mounted at GIZLET_RUNNER_ROOT.
+PATH="$mock_bin:$PATH" \
+    GIZLET_APP_ID="io.gizlet.smoke_port" \
+    GIZLET_RUNTIME_1="$rt1" \
+    GIZLET_RUNNER_ROOT="$rootfs" \
+    GIZLET_RUNTIMES_JSON="$runtimes_json" \
+    "$pkg/bin/pm" run --dir="$port" --entry="smoke_entry.sh" --save="$save" -- --smoke-arg
+
+[ "$(cat "$port/ro_file.txt")" = "original-ro-content" ] || fail "OverlayFS mutated lowerdir!"
+[ ! -e "$port/created.txt" ] || fail "OverlayFS leaked created file into lowerdir!"
+[ "$(cat "$save/upper/ro_file.txt")" = "modified-in-overlay" ] || fail "OverlayFS upper missing modified file"
+[ "$(cat "$save/upper/created.txt")" = "new-file-in-overlay" ] || fail "OverlayFS upper missing created file"
+[ "$(cat "$save/marker.txt")" = "save-marker" ] || fail "GIZLET_SAVE_DIR did not persist"
+[ "$(cat "$save/home/home_probe.txt")" = "home-marker" ] || fail "HOME did not persist"
+
+# Test 2: Self-mounted runtime.sqfs (without GIZLET_RUNNER_ROOT).
+save2=$work/save2
+mkdir -p "$save2"
+PATH="$mock_bin:$PATH" \
+    GIZLET_APP_ID="io.gizlet.smoke_port" \
+    GIZLET_RUNTIME_1="$rt1" \
+    GIZLET_RUNTIMES_JSON="$runtimes_json" \
+    "$pkg/bin/pm" run --dir="$port" --entry="smoke_entry.sh" --save="$save2" -- --smoke-arg
+
+# Test 3: Unchanged PortMaster launcher overriding GAMEDIR="/$directory/ports/<port>".
+unmod_port=$work/unmodified_pkg
+unmod_save=$work/unmodified_save
+mkdir -p "$unmod_port/unmodified_port" "$unmod_save"
+printf 'port-asset\n' > "$unmod_port/unmodified_port/game_data.bin"
+cat > "$unmod_port/Launch Unmodified.sh" <<'EOF'
+#!/bin/bash
+XDG_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+if [ -d "/opt/system/Tools/PortMaster/" ]; then
+    controlfolder="/opt/system/Tools/PortMaster"
+elif [ -d "/opt/tools/PortMaster/" ]; then
+    controlfolder="/opt/tools/PortMaster"
+elif [ -d "/roms/ports/PortMaster/" ]; then
+    controlfolder="/roms/ports/PortMaster"
+else
+    controlfolder="/roms/ports/PortMaster"
+fi
+source "$controlfolder/control.txt"
+[ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"
+get_controls
+GAMEDIR="/$directory/ports/unmodified_port"
+cd "$GAMEDIR"
+[ -f "$GAMEDIR/game_data.bin" ] || { echo "missing game_data.bin in $GAMEDIR" >&2; exit 1; }
+printf 'unmodified-ok\n' > "$GAMEDIR/wrote.txt"
+pm_finish
+EOF
+chmod 0755 "$unmod_port/Launch Unmodified.sh"
+chmod -R a-w "$unmod_port"
+
+PATH="$mock_bin:$PATH" \
+    GIZLET_APP_ID="io.portmaster.unmodified-alias" \
+    GIZLET_RUNTIME_1="$rt1" \
+    GIZLET_RUNNER_ROOT="$rootfs" \
+    "$pkg/bin/pm" run --dir="$unmod_port" --entry="Launch Unmodified.sh" --save="$unmod_save"
+
+[ ! -e "$unmod_port/unmodified_port/wrote.txt" ] || fail "unmodified launcher mutated lowerdir"
+[ "$(cat "$unmod_save/upper/unmodified_port/wrote.txt")" = "unmodified-ok" ] || fail "unmodified launcher OverlayFS upper missing write"
+
+step "Verify SIGTERM propagation and full PID-namespace / process-tree cleanup"
+chmod u+w "$port"
+cat > "$port/hang.sh" <<'EOF'
+#!/bin/bash
+sleep 60 &
+bg_pid=$!
+printf '%s\n' "$bg_pid" > "$GIZLET_SAVE_DIR/bg_pid"
+touch "$GIZLET_SAVE_DIR/ready"
+wait "$bg_pid"
+EOF
+chmod 0755 "$port/hang.sh"
+chmod a-w "$port"
+
+save3=$work/save3
+mkdir -p "$save3"
+GIZLET_APP_ID="io.gizlet.hang_port" \
+    GIZLET_RUNTIME_1="$rt1" \
+    GIZLET_RUNNER_ROOT="$rootfs" \
+    "$pkg/bin/pm" run --dir="$port" --entry="hang.sh" --save="$save3" &
+pm_pid=$!
+
+tries=0
+while [ ! -e "$save3/ready" ]; do
+    kill -0 "$pm_pid" 2>/dev/null || fail "pm exited before ready marker"
+    [ "$tries" -lt 100 ] || fail "timed out waiting for hang.sh ready marker"
+    sleep 0.1
+    tries=$((tries + 1))
+done
+
+kill -TERM "$pm_pid"
+status=0
+wait "$pm_pid" || status=$?
+[ "$status" -eq 143 ] || fail "expected pm exit status 143 on SIGTERM, got $status"
+
+# Verify no lingering sleep/bash process from our test remains on host.
+if pgrep -f "hang.sh" >/dev/null 2>&1; then
+    fail "hang.sh survived after pm exited"
+fi
+
+step "Verify setup failure after host bind mounts does not touch host files"
+if [ ! -d /data/profiles ]; then
+    mkdir -p /data/profiles
+    created_profiles_dir=1
+fi
+printf 'keep-me\n' > /data/profiles/.pm_smoke_keep
+created_profile_marker=1
+
+fail_save=$work/fail_save
+mkdir -p "$fail_save/upper"
+printf '#!/bin/sh\nexit 0\n' > "$fail_save/upper/run.sh"
+chmod 0755 "$fail_save/upper/run.sh"
+
+# Force OverlayFS mount failure (lowerdir == upperdir) AFTER /dev and /data/profiles bind.
+if GIZLET_APP_ID="io.gizlet.fail_cleanup" \
+    GIZLET_RUNTIME_1="$rt1" \
+    GIZLET_RUNNER_ROOT="$rootfs" \
+    "$pkg/bin/pm" run --dir="$fail_save/upper" --entry="run.sh" --save="$fail_save" 2>/dev/null; then
+    fail "expected pm run with overlapping lowerdir/upperdir to fail"
+fi
+[ "$(cat /data/profiles/.pm_smoke_keep)" = "keep-me" ] || fail "cleanup touched /data/profiles!"
+[ -c /dev/null ] || fail "cleanup affected /dev!"
+
+echo "smoke-test.sh: all checks passed"

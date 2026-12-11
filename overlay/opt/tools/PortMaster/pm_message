@@ -1,0 +1,10 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Standalone GizletOS pm_message helper.
+
+msg="${1:-}"
+if [ "$msg" = "--text" ] && [ $# -ge 2 ]; then
+    msg="$2"
+fi
+[ -n "$msg" ] && printf '[PortMaster] %s\n' "$msg"
+exit 0

@@ -1,0 +1,4 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# GizletOS GL4ES environment setup.
+source "${controlfolder:-/opt/tools/PortMaster}/libgl_default.txt"

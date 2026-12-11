@@ -1,0 +1,145 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# GizletOS modular PortMaster adaptation: resolves controller bindings via
+# `gizlet input resolve --sh`, populates SDL_GAMECONTROLLERCONFIG and
+# GIZLET_SWAP_AB_RESOLVED, and exposes GizletOS platform helper settings.
+
+_pm_resolve_input_sh() {
+    local gizlet_bin="" out=""
+    if [ -x /usr/bin/gizlet ]; then
+        gizlet_bin=/usr/bin/gizlet
+    elif command -v gizlet >/dev/null 2>&1; then
+        gizlet_bin="$(command -v gizlet)"
+    fi
+    if [ -n "$gizlet_bin" ]; then
+        if out="$("$gizlet_bin" input resolve --sh 2>/dev/null)"; then
+            case "
+$out
+" in
+                *"
+GIZLET_INPUT_VERSION=1
+"*)
+                    printf '%s\n' "$out"
+                    return 0
+                    ;;
+            esac
+        fi
+    fi
+    if [ -r /run/pm/gizlet-input.sh ]; then
+        cat /run/pm/gizlet-input.sh
+        return 0
+    fi
+    return 1
+}
+
+_pm_apply_gizlet_input() {
+    local resolved="" parsed="" line=""
+    if resolved="$(_pm_resolve_input_sh)"; then
+        parsed="$(printf '%s\n' "$resolved" | LC_ALL=C awk '
+BEGIN {
+    pos["south"]          = "b0"
+    pos["east"]           = "b1"
+    pos["north"]          = "b2"
+    pos["west"]           = "b3"
+    pos["left_shoulder"]  = "b4"
+    pos["right_shoulder"] = "b5"
+    pos["left_trigger"]   = "b6"
+    pos["right_trigger"]  = "b7"
+    pos["back"]           = "b8"
+    pos["start"]          = "b9"
+    pos["guide"]          = "b10"
+    pos["left_stick"]     = "b11"
+    pos["right_stick"]    = "b12"
+    pos["dpad_up"]        = "b13"
+    pos["dpad_down"]      = "b14"
+    pos["dpad_left"]      = "b15"
+    pos["dpad_right"]     = "b16"
+
+    n = 0
+    sdl[++n] = "a";             giz[n] = "GIZLET_GAMEPAD_A";      def[n] = "east"
+    sdl[++n] = "b";             giz[n] = "GIZLET_GAMEPAD_B";      def[n] = "south"
+    sdl[++n] = "x";             giz[n] = "GIZLET_GAMEPAD_X";      def[n] = "north"
+    sdl[++n] = "y";             giz[n] = "GIZLET_GAMEPAD_Y";      def[n] = "west"
+    sdl[++n] = "leftshoulder";  giz[n] = "GIZLET_GAMEPAD_L1";     def[n] = "left_shoulder"
+    sdl[++n] = "rightshoulder"; giz[n] = "GIZLET_GAMEPAD_R1";     def[n] = "right_shoulder"
+    sdl[++n] = "lefttrigger";   giz[n] = "GIZLET_GAMEPAD_L2";     def[n] = "left_trigger"
+    sdl[++n] = "righttrigger";  giz[n] = "GIZLET_GAMEPAD_R2";     def[n] = "right_trigger"
+    sdl[++n] = "back";          giz[n] = "GIZLET_GAMEPAD_SELECT"; def[n] = "back"
+    sdl[++n] = "start";         giz[n] = "GIZLET_GAMEPAD_START";  def[n] = "start"
+    sdl[++n] = "leftstick";     giz[n] = "GIZLET_GAMEPAD_L3";     def[n] = "left_stick"
+    sdl[++n] = "rightstick";    giz[n] = "GIZLET_GAMEPAD_R3";     def[n] = "right_stick"
+    sdl[++n] = "dpup";          giz[n] = "GIZLET_GAMEPAD_UP";     def[n] = "dpad_up"
+    sdl[++n] = "dpdown";        giz[n] = "GIZLET_GAMEPAD_DOWN";   def[n] = "dpad_down"
+    sdl[++n] = "dpleft";        giz[n] = "GIZLET_GAMEPAD_LEFT";   def[n] = "dpad_left"
+    sdl[++n] = "dpright";       giz[n] = "GIZLET_GAMEPAD_RIGHT";  def[n] = "dpad_right"
+}
+{
+    sub(/\r$/, "")
+    eq = index($0, "=")
+    if (eq > 1) {
+        key = substr($0, 1, eq - 1)
+        val = substr($0, eq + 1)
+        has[key] = 1
+        cfg[key] = val
+    }
+}
+END {
+    swap = (has["GIZLET_SWAP_AB_RESOLVED"] && cfg["GIZLET_SWAP_AB_RESOLVED"] == "1") ? "1" : "0"
+    dz_l = has["GIZLET_DEADZONE_LEFT"] ? cfg["GIZLET_DEADZONE_LEFT"] : "0.2"
+    dz_r = has["GIZLET_DEADZONE_RIGHT"] ? cfg["GIZLET_DEADZONE_RIGHT"] : "0.18"
+    out = "19000000010000008811000088010000,r36s_Gamepad,"
+    for (i = 1; i <= n; i++) {
+        key = giz[i]
+        raw = has[key] ? cfg[key] : def[i]
+        if (raw == "") continue
+        m = split(raw, parts, ",")
+        for (j = 1; j <= m; j++) {
+            p = parts[j]
+            if (p in pos) {
+                entry = sdl[i] ":" pos[p]
+                if (!(entry in emitted)) {
+                    emitted[entry] = 1
+                    out = out entry ","
+                }
+                break
+            }
+        }
+    }
+    out = out "guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
+    printf "SWAP=%s\nDZ_L=%s\nDZ_R=%s\nCFG=%s\n", swap, dz_l, dz_r, out
+}')"
+        while IFS= read -r line; do
+            case "$line" in
+                SWAP=*) export GIZLET_SWAP_AB_RESOLVED="${line#SWAP=}" ;;
+                DZ_L=*) export GIZLET_DEADZONE_LEFT="${line#DZ_L=}" ;;
+                DZ_R=*) export GIZLET_DEADZONE_RIGHT="${line#DZ_R=}" ;;
+                CFG=*)  sdl_controllerconfig="${line#CFG=}" ;;
+            esac
+        done <<EOF
+$parsed
+EOF
+    else
+        export GIZLET_SWAP_AB_RESOLVED="${GIZLET_SWAP_AB_RESOLVED:-0}"
+        export GIZLET_DEADZONE_LEFT="${GIZLET_DEADZONE_LEFT:-0.2}"
+        export GIZLET_DEADZONE_RIGHT="${GIZLET_DEADZONE_RIGHT:-0.18}"
+        sdl_controllerconfig="19000000010000008811000088010000,r36s_Gamepad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,back:b8,start:b9,leftstick:b11,rightstick:b12,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
+    fi
+
+    export sdl_controllerconfig
+    export SDL_GAMECONTROLLERCONFIG="$sdl_controllerconfig"
+    export SDL_GAMECONTROLLERCONFIG_FILE="${SDL_GAMECONTROLLERCONFIG_FILE:-/tmp/gamecontrollerdb.txt}"
+    printf '%s\n' "$sdl_controllerconfig" > "$SDL_GAMECONTROLLERCONFIG_FILE" 2>/dev/null || true
+}
+
+_pm_apply_gizlet_input
+
+export LIBGL_DRIVERS_PATH="${LIBGL_DRIVERS_PATH:-/data/device/runtime/1/lib/dri}"
+export GODOT2_OPTS="-r ${DISPLAY_WIDTH:-640}x${DISPLAY_HEIGHT:-480} -f"
+export GODOT_OPTS="--resolution ${DISPLAY_WIDTH:-640}x${DISPLAY_HEIGHT:-480} -f"
+
+if [ -n "${LIBGL_ES:-}${LIBGL_GL:-}${LIBGL_FB:-}" ] && [ -d /usr/lib/gl4es ]; then
+    case ":${LD_LIBRARY_PATH:-}:" in
+        *:/usr/lib/gl4es:*) ;;
+        *) export LD_LIBRARY_PATH="/usr/lib/gl4es${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+    esac
+fi

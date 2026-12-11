@@ -1,0 +1,25 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Enables gl4es OpenGL-over-GLES2 translation for ports requesting LIBGL.
+
+export LIBGL_ES="${LIBGL_ES:-2}"
+export LIBGL_GL="${LIBGL_GL:-21}"
+export LIBGL_FB="${LIBGL_FB:-4}"
+
+for _gl_dir in "$PWD/gl4es.${DEVICE_ARCH:-aarch64}" "$PWD/gl4es" "/usr/lib/gl4es"; do
+    if [ -d "$_gl_dir" ]; then
+        case ":${LD_LIBRARY_PATH:-}:" in
+            *":$_gl_dir:"*) ;;
+            *) export LD_LIBRARY_PATH="$_gl_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+        esac
+    fi
+done
+
+for _lib_dir in "$PWD/libs.${DEVICE_ARCH:-aarch64}" "$PWD/libs"; do
+    if [ -d "$_lib_dir" ]; then
+        case ":${LD_LIBRARY_PATH:-}:" in
+            *":$_lib_dir:"*) ;;
+            *) export LD_LIBRARY_PATH="$_lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+        esac
+    fi
+done

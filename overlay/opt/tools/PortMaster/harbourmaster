@@ -1,0 +1,65 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Offline GizletOS harbourmaster shim: resolves only locally pre-mounted
+# engine runtimes under /run/pm/runtimes and /opt/tools/PortMaster/libs.
+# Never contacts external PortMaster stores or the network.
+set -eu
+
+quiet=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --quiet|-q|--no-check)
+            quiet=1
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+cmd="${1:-}"
+[ -n "$cmd" ] || {
+    echo "harbourmaster (GizletOS offline shim): missing command" >&2
+    exit 2
+}
+shift
+
+case "$cmd" in
+    runtime_check)
+        rt="${1:-}"
+        if [ -z "$rt" ]; then
+            echo "harbourmaster: runtime_check requires a runtime filename" >&2
+            exit 2
+        fi
+        base="${rt##*/}"
+        if [ -e "/run/pm/runtimes/$base" ] || [ -e "/opt/tools/PortMaster/libs/$base" ]; then
+            if [ "$quiet" -eq 0 ]; then
+                printf 'harbourmaster: runtime %s is available locally\n' "$base"
+            fi
+            exit 0
+        fi
+        printf 'harbourmaster: missing local runtime %s (external store downloads are disabled on GizletOS; install the Gizlet runtime package providing %s)\n' "$base" "$base" >&2
+        exit 1
+        ;;
+    runtime_list)
+        if [ -d /run/pm/runtimes ]; then
+            for entry in /run/pm/runtimes/*; do
+                [ -e "$entry" ] || continue
+                printf '%s\n' "${entry##*/}"
+            done
+        fi
+        exit 0
+        ;;
+    *)
+        printf 'harbourmaster: %s is unavailable in GizletOS offline runtime shim\n' "$cmd" >&2
+        exit 1
+        ;;
+esac
