@@ -139,19 +139,27 @@ chroot "$runtime" dpkg-query -W -f '${source:Package}=${source:Version}\n' | sor
 sed -i '/^glibc=/d' "$build_dir/sources.list"
 sort -u -o "$build_dir/sources.list" "$build_dir/sources.list"
 
-# Strip libc6 / glibc files and any Mesa / ALSA / SDL2 / SDL3 libraries.
-for pkg in libc6 libc-bin libc-gconv-modules-extra; do
-    if chroot "$runtime" dpkg-query -s "$pkg" >/dev/null 2>&1; then
-        chroot "$runtime" dpkg-query -L "$pkg" | while IFS= read -r f; do
-            rel=${f#/}
-            [ -n "$rel" ] || continue
-            target=$runtime/$rel
-            if [ -L "$target" ] || [ -f "$target" ]; then
-                rm -f "$target"
-            fi
-        done
+# Collect all binary packages built from `glibc` and their file lists BEFORE
+# removing any files, so `chroot ... dpkg-query` still has ld.so for every query.
+chroot "$runtime" dpkg-query -W -f '${Package}\t${source:Package}\n' | \
+    awk '$2 == "glibc" { print $1 }' > "$build_dir/glibc.pkgs"
+: > "$build_dir/glibc.files"
+while IFS= read -r pkg; do
+    [ -n "$pkg" ] || continue
+    chroot "$runtime" dpkg-query -L "$pkg" >> "$build_dir/glibc.files"
+done < "$build_dir/glibc.pkgs"
+while IFS= read -r f; do
+    rel=${f#/}
+    [ -n "$rel" ] || continue
+    target=$runtime/$rel
+    if [ -L "$target" ] || [ -f "$target" ]; then
+        rm -f "$target"
     fi
-done
+done < "$build_dir/glibc.files"
+while IFS= read -r pkg; do
+    [ -n "$pkg" ] || continue
+    rm -rf "$runtime/usr/share/doc/$pkg"
+done < "$build_dir/glibc.pkgs"
 
 find "$runtime" \( -type f -o -type l \) \( \
     -name 'libc.so*' -o -name 'ld-linux-aarch64.so*' -o \

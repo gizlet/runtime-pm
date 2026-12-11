@@ -68,7 +68,8 @@ forbidden=$(find "$rootfs" \( -type f -o -type l \) \( \
     -name 'libOpenGL*' -o -name 'libGLdispatch*' -o -name 'libglvnd*' -o \
     -name 'libgbm*' -o -name 'libdrm*' -o -name 'libgallium*' -o \
     -name 'libglapi*' -o -name 'libLLVM*' -o \
-    -name 'libasound*' -o -name 'libSDL2*' -o -name 'libSDL3*' -o -name 'libSDL*' \
+    -name 'libasound*' -o -name 'libSDL2*' -o -name 'libSDL3*' -o -name 'libSDL*' -o \
+    -name 'ldconfig' -o -name 'getconf' -o -name 'localedef' \
 \) -o -type d -name 'dri' -o -type d -name 'gconv' -o -type d -name 'alsa-lib')
 [ -z "$forbidden" ] || fail "duplicate system libraries found in runtime.sqfs: $forbidden"
 
@@ -91,7 +92,7 @@ mirror=https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT/
 keyring=/usr/share/keyrings/debian-archive-keyring.gpg
 rt1_pkgs="libc6,libegl1,libegl-mesa0,libgles2,libgbm1,libdrm2,libgl1-mesa-dri,mesa-libgallium,libasound2t64,libsdl2-2.0-0,libevdev2,libstdc++6,libgcc-s1,zlib1g"
 
-mmdebstrap --mode=root --variant=custom --architectures="$DEBIAN_ARCH" \
+mmdebstrap --mode=root --variant=minbase --architectures="$DEBIAN_ARCH" \
     --aptopt='Acquire::Check-Valid-Until "false"' \
     --aptopt='Acquire::Retries "8"' \
     --aptopt='Acquire::http::Timeout "60"' \

@@ -559,6 +559,25 @@ mod linux {
         unsafe { libc::_exit(127) };
     }
 
+    struct CloseGuard(libc::c_int);
+
+    impl Drop for CloseGuard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                let _ = unsafe { libc::close(self.0) };
+                self.0 = -1;
+            }
+        }
+    }
+
+    fn create_liveness_pipe() -> Result<(libc::c_int, libc::c_int), String> {
+        let mut fds = [-1 as libc::c_int; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(format!("pipe2: {}", io::Error::last_os_error()));
+        }
+        Ok((fds[0], fds[1]))
+    }
+
     struct SupervisorCtx<'a> {
         cfg: &'a RunConfig,
         staging_root: &'a Path,
@@ -566,7 +585,7 @@ mod linux {
         runner_sqfs: Option<&'a Path>,
         host_gizlet: Option<&'a Path>,
         host_input_sh: Option<&'a str>,
-        parent_pid: libc::pid_t,
+        parent_liveness_fd: libc::c_int,
         signals: &'a SignalMonitor,
     }
 
@@ -577,17 +596,27 @@ mod linux {
         let runner_sqfs = ctx.runner_sqfs;
         let host_gizlet = ctx.host_gizlet;
         let host_input_sh = ctx.host_input_sh;
-        let parent_pid = ctx.parent_pid;
         let signals = ctx.signals;
+        let _liveness_guard = CloseGuard(ctx.parent_liveness_fd);
         if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } != 0 {
             return Err(format!(
                 "prctl(PR_SET_PDEATHSIG): {}",
                 io::Error::last_os_error()
             ));
         }
-        if unsafe { libc::getppid() } != parent_pid {
+        let mut pfd = libc::pollfd {
+            fd: ctx.parent_liveness_fd,
+            events: 0,
+            revents: 0,
+        };
+        let poll_rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if poll_rc < 0 {
+            return Err(format!("poll(parent pipe): {}", io::Error::last_os_error()));
+        }
+        if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
             return Err("parent exited before PID 1 initialization".into());
         }
+        drop(_liveness_guard);
 
         make_slave_rec(Path::new("/"))?;
 
@@ -819,6 +848,12 @@ mod linux {
         let _ = fs::create_dir_all("/tmp/pm-cache/mesa");
         let _ = fs::create_dir_all("/tmp/pm-cache/gstreamer-1.0");
 
+        if let Some(sig) = signals.wait_event(0)? {
+            if sig == libc::SIGTERM || sig == libc::SIGINT {
+                return Ok(128 + sig);
+            }
+        }
+
         let payload_pid = unsafe { libc::fork() };
         if payload_pid < 0 {
             return Err(format!("fork payload: {}", io::Error::last_os_error()));
@@ -945,14 +980,19 @@ mod linux {
         }
 
         let signals = SignalMonitor::install()?;
-        let parent_pid = unsafe { libc::getpid() };
+        let (liveness_rfd, liveness_wfd) = create_liveness_pipe().inspect_err(|_| {
+            let _ = fs::remove_dir_all(&session_dir);
+        })?;
         let child_ns_pid = unsafe { libc::fork() };
         if child_ns_pid < 0 {
             let err = io::Error::last_os_error();
+            let _ = unsafe { libc::close(liveness_rfd) };
+            let _ = unsafe { libc::close(liveness_wfd) };
             let _ = fs::remove_dir_all(&session_dir);
             return Err(format!("fork PID 1: {err}"));
         }
         if child_ns_pid == 0 {
+            let _ = unsafe { libc::close(liveness_wfd) };
             let code = match run_pid1_supervisor(SupervisorCtx {
                 cfg: &resolved_cfg,
                 staging_root: &staging_root,
@@ -960,7 +1000,7 @@ mod linux {
                 runner_sqfs: runner_sqfs.as_deref(),
                 host_gizlet: host_gizlet.as_deref(),
                 host_input_sh: host_input_sh.as_deref(),
-                parent_pid,
+                parent_liveness_fd: liveness_rfd,
                 signals: &signals,
             }) {
                 Ok(c) => c,
@@ -971,6 +1011,8 @@ mod linux {
             };
             unsafe { libc::_exit(code) };
         }
+        let _ = unsafe { libc::close(liveness_rfd) };
+        let _parent_liveness_write = CloseGuard(liveness_wfd);
 
         let mut forwarded = false;
         let exit_code = loop {
