@@ -66,6 +66,35 @@ jobs:
           persist-credentials: false
       - if: hashFiles('gizlet.toml') != ''
         uses: gizlet/.github/.github/actions/version@latest
+      - name: Prepare Bazel build sandbox
+        if: hashFiles('MODULE.bazel') != ''
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends build-essential squashfs-tools uidmap
+          if ! unshare --user --map-root-user --mount --propagation private true; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+            unshare --user --map-root-user --mount --propagation private true
+          fi
+      - name: Install Bazelisk
+        if: hashFiles('MODULE.bazel') != ''
+        env:
+          BAZELISK_VERSION: v1.30.0
+        run: |
+          set -eu
+          if command -v bazel >/dev/null; then exit 0; fi
+          dir="$RUNNER_TEMP/bazelisk"
+          mkdir -p "$dir"
+          curl -fsSL -o "$dir/bazel"             "https://github.com/bazelbuild/bazelisk/releases/download/$BAZELISK_VERSION/bazelisk-linux-arm64"
+          echo "b2bcc040c213b44586b121bda6d983c35df121b917c3a7a66fb16f2fa0df1a4f  $dir/bazel" | sha256sum -c -
+          chmod +x "$dir/bazel"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Set up Bazel caches
+        if: hashFiles('MODULE.bazel') != ''
+        uses: bazel-contrib/setup-bazel@f34d6a05eae3c24acab7fa54587492daeaeffdab
+        with:
+          bazelisk-cache: true
+          repository-cache: true
+          cache-save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - id: build
         name: Build, test and package
         run: |
