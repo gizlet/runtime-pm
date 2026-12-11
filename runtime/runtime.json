@@ -1,0 +1,32 @@
+{
+ "snapshot": "20261208T000000Z",
+ "suite": "forky",
+ "architecture": "arm64",
+ "required": false,
+ "packages": [
+  "bash",
+  "bzip2",
+  "coreutils",
+  "dash",
+  "debianutils",
+  "diffutils",
+  "findutils",
+  "gawk",
+  "grep",
+  "gzip",
+  "libevdev2",
+  "mount",
+  "patch",
+  "procps",
+  "sed",
+  "tar",
+  "unzip",
+  "util-linux",
+  "xdelta3",
+  "xz-utils"
+ ],
+ "prefer": {
+  "awk": "gawk"
+ },
+ "exclude": []
+}

@@ -1,0 +1,75 @@
+load("@gizlet_os//devops/bazel/debian:defs.bzl", "debian_rootfs")
+load(":defs.bzl", "pm_binary", "pm_gl4es", "pm_gptokeyb2", "pm_rt1_fixture", "pm_runtime")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "packages.lock.json",
+    "rt1.lock.json",
+    "runtime.lock.json",
+])
+
+debian_rootfs(
+    name = "build-root",
+    bootstrap_busybox = "@bookworm//:bootstrap/bin/busybox",
+    debs = "@bookworm//:debs",
+)
+
+pm_binary(
+    name = "pm",
+    crates = "@pm_crates//:vendor",
+    lock = "//:Cargo.lock",
+    manifest = "//:Cargo.toml",
+    srcs = ["//:src"],
+    target_std = "@rust_std_aarch64_unknown_linux_musl//:rust_std",
+)
+
+pm_gptokeyb2(
+    name = "gptokeyb2",
+    license_out = "gptokeyb2-GPL-2.0.txt",
+    out = "gptokeyb2.tar.gz",
+    root = ":build-root",
+    source = "@upstream_archives//:gptokeyb2.tar.gz",
+)
+
+filegroup(
+    name = "gptokeyb2-license",
+    srcs = [":gptokeyb2"],
+    output_group = "license",
+)
+
+pm_gl4es(
+    name = "gl4es",
+    license_out = "gl4es-MIT.txt",
+    out = "gl4es.tar.gz",
+    root = ":build-root",
+    source = "@upstream_archives//:gl4es.tar.gz",
+)
+
+filegroup(
+    name = "gl4es-license",
+    srcs = [":gl4es"],
+    output_group = "license",
+)
+
+pm_runtime(
+    name = "runtime",
+    debs = "@forky_runtime//:debs",
+    gl4es = ":gl4es",
+    gl4es_license = ":gl4es-license",
+    gptokeyb2 = ":gptokeyb2",
+    gptokeyb2_license = ":gptokeyb2-license",
+    license = "//:LICENSE",
+    meta_out = "runtime-meta.json",
+    out = "runtime.sqfs",
+    overlay = ["//:overlay"],
+    pm = ":pm",
+    root = ":build-root",
+)
+
+pm_rt1_fixture(
+    name = "rt1-fixture",
+    debs = "@forky_rt1//:debs",
+    out = "rt1-fixture.tar",
+    root = ":build-root",
+)

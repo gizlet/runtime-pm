@@ -1,6 +1,8 @@
+/bazel-*
 dist/
 target/
 build/
 .cache/
+__pycache__/
 *.gzl
 *.sqfs

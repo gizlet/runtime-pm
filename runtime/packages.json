@@ -1,0 +1,26 @@
+{
+ "snapshot": "20261120T000000Z",
+ "suite": "bookworm",
+ "architecture": "arm64",
+ "packages": [
+  "binutils",
+  "build-essential",
+  "busybox-static",
+  "cmake",
+  "dpkg",
+  "file",
+  "libevdev-dev",
+  "libsdl2-dev",
+  "ninja-build",
+  "patchelf",
+  "pkgconf",
+  "python3",
+  "squashfs-tools",
+  "xz-utils"
+ ],
+ "prefer": {
+  "awk": "mawk",
+  "pkg-config": "pkgconf"
+ },
+ "exclude": []
+}

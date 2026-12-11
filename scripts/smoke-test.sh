@@ -94,21 +94,29 @@ for req in \
     [ -e "$rootfs/$req" ] || fail "missing $req in runtime.sqfs"
 done
 
-step "Build Runtime 1 fixture from Debian $DEBIAN_SUITE ($DEBIAN_SNAPSHOT) and verify ELF linking"
+step "Load Runtime 1 fixture from Debian $DEBIAN_SUITE ($DEBIAN_SNAPSHOT) and verify ELF linking"
 rt1_raw=$work/rt1_raw
 rt1=$work/rt1
-mirror=https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT/
-keyring=/usr/share/keyrings/debian-archive-keyring.gpg
-rt1_pkgs="libc6,libegl1,libegl-mesa0,libgles2,libgbm1,libdrm2,libgl1-mesa-dri,mesa-libgallium,libasound2t64,libsdl2-2.0-0,libevdev2,libstdc++6,libgcc-s1,zlib1g"
+if [ -n "${GIZLET_RT1_TAR:-}" ] && [ -f "$GIZLET_RT1_TAR" ]; then
+    mkdir -p "$rt1_raw"
+    tar -xf "$GIZLET_RT1_TAR" -C "$rt1_raw"
+elif [ -f "$project/bazel-bin/runtime/rt1-fixture.tar" ]; then
+    mkdir -p "$rt1_raw"
+    tar -xf "$project/bazel-bin/runtime/rt1-fixture.tar" -C "$rt1_raw"
+else
+    mirror=https://snapshot.debian.org/archive/debian/$DEBIAN_SNAPSHOT/
+    keyring=/usr/share/keyrings/debian-archive-keyring.gpg
+    rt1_pkgs="libc6,libegl1,libegl-mesa0,libgles2,libgbm1,libdrm2,libgl1-mesa-dri,mesa-libgallium,libasound2t64,libsdl2-2.0-0,libevdev2,libstdc++6,libgcc-s1,zlib1g"
 
-mmdebstrap --mode=root --variant=minbase --architectures="$DEBIAN_ARCH" \
-    --aptopt='Acquire::Check-Valid-Until "false"' \
-    --aptopt='Acquire::Retries "8"' \
-    --aptopt='Acquire::http::Timeout "60"' \
-    --aptopt='Acquire::https::Timeout "60"' \
-    --aptopt='APT::Install-Recommends "false"' \
-    --include="$rt1_pkgs" --format=directory "$DEBIAN_SUITE" "$rt1_raw" \
-    "deb [signed-by=$keyring] $mirror $DEBIAN_SUITE main"
+    mmdebstrap --mode=root --variant=minbase --architectures="$DEBIAN_ARCH" \
+        --aptopt='Acquire::Check-Valid-Until "false"' \
+        --aptopt='Acquire::Retries "8"' \
+        --aptopt='Acquire::http::Timeout "60"' \
+        --aptopt='Acquire::https::Timeout "60"' \
+        --aptopt='APT::Install-Recommends "false"' \
+        --include="$rt1_pkgs" --format=directory "$DEBIAN_SUITE" "$rt1_raw" \
+        "deb [signed-by=$keyring] $mirror $DEBIAN_SUITE main"
+fi
 
 mkdir -p "$rt1/lib" "$rt1/share/fonts"
 for d in "$rt1_raw/usr/lib/aarch64-linux-gnu" "$rt1_raw/lib/aarch64-linux-gnu"; do

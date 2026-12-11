@@ -1,0 +1,252 @@
+"""Bazel build rules for io.gizlet.runtime-pm."""
+
+load("@gizlet_os//devops/bazel/krun:defs.bzl", "KRUN_ATTRS", "krun_action")
+
+_ENV = {"LC_ALL": "C", "SOURCE_DATE_EPOCH": "1795325029", "TZ": "UTC"}
+_MUSL_TRIPLE = "aarch64-unknown-linux-musl"
+
+def _pm_binary_impl(ctx):
+    toolchain = ctx.toolchains["@rules_rust//rust:toolchain_type"]
+    out = ctx.actions.declare_file(ctx.attr.name)
+
+    vendor_configs = [f for f in ctx.files.crates if f.basename == "cargo-sources.toml"]
+    if len(vendor_configs) != 1:
+        fail("Expected one cargo-sources.toml in crates, found %s" % vendor_configs)
+    crates_root = vendor_configs[0].dirname
+
+    marker = "/lib/rustlib/%s/" % _MUSL_TRIPLE
+    std_roots = [f.path.split(marker)[0] for f in ctx.files.target_std if marker in f.path]
+    if not std_roots:
+        fail("target_std has no %s library" % _MUSL_TRIPLE)
+
+    script = ctx.actions.declare_file(ctx.attr.name + ".cargo.sh")
+    ctx.actions.write(
+        script,
+        """\
+#!/bin/sh
+set -eu
+EXECROOT=$PWD
+scratch=$(mktemp -d "${{TMPDIR:-/tmp}}/pm-cargo.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+export CARGO_HOME="$scratch/home"
+export CARGO_TARGET_DIR="$scratch/target"
+export RUSTC="$EXECROOT/{rustc}"
+export RUSTDOC=/nonexistent
+export CARGO_INCREMENTAL=0
+
+mkdir -p "$scratch/sysroot/lib/rustlib"
+for dir in "$EXECROOT/{sysroot}"/lib/rustlib/*; do
+    ln -s "$dir" "$scratch/sysroot/lib/rustlib/"
+done
+ln -s "$EXECROOT/{std_root}/lib/rustlib/{triple}" "$scratch/sysroot/lib/rustlib/{triple}"
+
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$EXECROOT/{linker}"
+export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUSTFLAGS="--sysroot=$scratch/sysroot -C linker-flavor=ld.lld -C link-self-contained=yes --remap-path-prefix=$scratch/src=. --remap-path-prefix=$EXECROOT=."
+
+mkdir -p "$scratch/src/.cargo"
+cp "$EXECROOT/{manifest}" "$scratch/src/Cargo.toml"
+cp "$EXECROOT/{lock}" "$scratch/src/Cargo.lock"
+chmod u+w "$scratch/src/Cargo.lock"
+ln -s "$EXECROOT/src" "$scratch/src/src"
+cat > "$scratch/src/.cargo/config.toml" <<EOF
+[source.crates-io]
+replace-with = "vendored"
+
+[source.vendored]
+directory = "$EXECROOT/{crates_root}/vendor"
+
+[net]
+offline = true
+EOF
+
+cd "$scratch/src"
+"$EXECROOT/{cargo}" build --locked --offline --release --quiet --bin pm --target {triple}
+cp "$CARGO_TARGET_DIR/{triple}/release/pm" "$EXECROOT/{out}"
+""".format(
+            rustc = toolchain.rustc.path,
+            cargo = toolchain.cargo.path,
+            linker = toolchain.linker.path,
+            sysroot = toolchain.sysroot,
+            std_root = std_roots[0],
+            triple = _MUSL_TRIPLE,
+            manifest = ctx.file.manifest.path,
+            lock = ctx.file.lock.path,
+            crates_root = crates_root,
+            out = out.path,
+        ),
+        is_executable = True,
+    )
+    ctx.actions.run(
+        executable = script,
+        inputs = depset(
+            [ctx.file.manifest, ctx.file.lock, toolchain.linker] + ctx.files.srcs + ctx.files.crates + ctx.files.target_std,
+            transitive = [toolchain.all_files],
+        ),
+        outputs = [out],
+        mnemonic = "CargoMusl",
+        progress_message = "Building static aarch64-unknown-linux-musl pm binary",
+        env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+    )
+    return [DefaultInfo(files = depset([out]), executable = out)]
+
+pm_binary = rule(
+    implementation = _pm_binary_impl,
+    attrs = {
+        "manifest": attr.label(mandatory = True, allow_single_file = ["Cargo.toml"]),
+        "lock": attr.label(mandatory = True, allow_single_file = ["Cargo.lock"]),
+        "srcs": attr.label_list(mandatory = True, allow_files = True),
+        "crates": attr.label(mandatory = True),
+        "target_std": attr.label(mandatory = True, allow_files = True),
+    },
+    toolchains = ["@rules_rust//rust:toolchain_type"],
+    executable = True,
+    doc = "Cross-compiles the static aarch64-unknown-linux-musl pm runner using rules_rust and vendored crates.",
+)
+
+def _pm_gptokeyb2_impl(ctx):
+    out = ctx.outputs.out
+    license_out = ctx.outputs.license_out
+    krun_action(
+        ctx,
+        root_disk = ctx.file.root,
+        inputs = {
+            ctx.file._script: "gptokeyb2.sh",
+            ctx.file.source: "source.tar.gz",
+        },
+        outputs = [out, license_out],
+        command = ["/bin/sh", "/in/gptokeyb2.sh", out.basename, license_out.basename],
+        env = _ENV,
+        cpus = 4,
+        mem = 4096,
+        mnemonic = "Gptokeyb2",
+        progress_message = "Building gptokeyb2 and libinterpose.aarch64.so in build VM",
+    )
+    return [
+        DefaultInfo(files = depset([out])),
+        OutputGroupInfo(license = depset([license_out])),
+    ]
+
+pm_gptokeyb2 = rule(
+    implementation = _pm_gptokeyb2_impl,
+    attrs = KRUN_ATTRS | {
+        "out": attr.output(mandatory = True),
+        "license_out": attr.output(mandatory = True),
+        "root": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "source": attr.label(mandatory = True, allow_single_file = True),
+        "_script": attr.label(default = ":gptokeyb2.sh", allow_single_file = True),
+    },
+)
+
+def _pm_gl4es_impl(ctx):
+    out = ctx.outputs.out
+    license_out = ctx.outputs.license_out
+    krun_action(
+        ctx,
+        root_disk = ctx.file.root,
+        inputs = {
+            ctx.file._script: "gl4es.sh",
+            ctx.file.source: "source.tar.gz",
+        },
+        outputs = [out, license_out],
+        command = ["/bin/sh", "/in/gl4es.sh", out.basename, license_out.basename],
+        env = _ENV,
+        cpus = 4,
+        mem = 4096,
+        mnemonic = "Gl4es",
+        progress_message = "Building gl4es libGL.so.1 in build VM",
+    )
+    return [
+        DefaultInfo(files = depset([out])),
+        OutputGroupInfo(license = depset([license_out])),
+    ]
+
+pm_gl4es = rule(
+    implementation = _pm_gl4es_impl,
+    attrs = KRUN_ATTRS | {
+        "out": attr.output(mandatory = True),
+        "license_out": attr.output(mandatory = True),
+        "root": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "source": attr.label(mandatory = True, allow_single_file = True),
+        "_script": attr.label(default = ":gl4es.sh", allow_single_file = True),
+    },
+)
+
+def _pm_runtime_impl(ctx):
+    out = ctx.outputs.out
+    meta_out = ctx.outputs.meta_out
+    inputs = {
+        ctx.file._script: "runtime.sh",
+        ctx.file.pm: "pm",
+        ctx.file.gptokeyb2: "gptokeyb2.tar.gz",
+        ctx.file.gptokeyb2_license: "licenses/gptokeyb2-GPL-2.0.txt",
+        ctx.file.gl4es: "gl4es.tar.gz",
+        ctx.file.gl4es_license: "licenses/gl4es-MIT.txt",
+        ctx.file.license: "licenses/io.gizlet.runtime-pm-MIT.txt",
+    }
+    for deb in ctx.files.debs:
+        inputs[deb] = "debs/" + deb.basename
+    for f in ctx.files.overlay:
+        inputs[f] = f.short_path
+    krun_action(
+        ctx,
+        root_disk = ctx.file.root,
+        inputs = inputs,
+        outputs = [out, meta_out],
+        command = ["/bin/sh", "/in/runtime.sh", out.basename, meta_out.basename],
+        env = _ENV,
+        cpus = 4,
+        mem = 4096,
+        mnemonic = "PmRuntime",
+        progress_message = "Assembling io.gizlet.runtime-pm runtime.sqfs",
+    )
+    return [
+        DefaultInfo(files = depset([out, meta_out])),
+        OutputGroupInfo(meta = depset([meta_out])),
+    ]
+
+pm_runtime = rule(
+    implementation = _pm_runtime_impl,
+    attrs = KRUN_ATTRS | {
+        "out": attr.output(mandatory = True),
+        "meta_out": attr.output(mandatory = True),
+        "root": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "debs": attr.label(mandatory = True, allow_files = [".deb"]),
+        "pm": attr.label(mandatory = True, allow_single_file = True),
+        "gptokeyb2": attr.label(mandatory = True, allow_single_file = True),
+        "gptokeyb2_license": attr.label(mandatory = True, allow_single_file = True),
+        "gl4es": attr.label(mandatory = True, allow_single_file = True),
+        "gl4es_license": attr.label(mandatory = True, allow_single_file = True),
+        "overlay": attr.label_list(mandatory = True, allow_files = True),
+        "license": attr.label(mandatory = True, allow_single_file = True),
+        "_script": attr.label(default = ":runtime.sh", allow_single_file = True),
+    },
+)
+
+def _pm_rt1_fixture_impl(ctx):
+    out = ctx.outputs.out
+    inputs = {ctx.file._script: "rt1.sh"}
+    for deb in ctx.files.debs:
+        inputs[deb] = "debs/" + deb.basename
+    krun_action(
+        ctx,
+        root_disk = ctx.file.root,
+        inputs = inputs,
+        outputs = [out],
+        command = ["/bin/sh", "/in/rt1.sh", out.basename],
+        env = _ENV,
+        cpus = 4,
+        mem = 4096,
+        mnemonic = "Rt1Fixture",
+        progress_message = "Building pinned forky Runtime 1 smoke fixture",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+pm_rt1_fixture = rule(
+    implementation = _pm_rt1_fixture_impl,
+    attrs = KRUN_ATTRS | {
+        "out": attr.output(mandatory = True),
+        "root": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "debs": attr.label(mandatory = True, allow_files = [".deb"]),
+        "_script": attr.label(default = ":rt1.sh", allow_single_file = True),
+    },
+)
