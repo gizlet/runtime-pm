@@ -1,0 +1,144 @@
+name: CI
+
+on:
+  issue_comment:
+    types: [created]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: Pull request to run for; leave empty to run on the selected ref.
+        required: false
+        default: ''
+        type: string
+      head_sha:
+        description: Expected pull-request head; a moved head is skipped.
+        required: false
+        default: ''
+        type: string
+
+concurrency:
+  group: store-ci-${{ (github.event_name == 'issue_comment' || inputs.pull_request_number != '') && github.run_id || github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  start:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.pull_request_number != '')
+      || (github.event_name == 'issue_comment' && github.event.issue.pull_request
+          && contains(github.event.comment.body, '/ci'))
+    permissions:
+      checks: write
+      contents: read
+      pull-requests: write
+    uses: gizlet/.github/.github/workflows/pr-check-start.yml@latest
+    with:
+      check-name: CI
+      command: /ci
+      pull_request_number: ${{ inputs.pull_request_number }}
+      head_sha: ${{ inputs.head_sha }}
+
+  arm64:
+    name: Build, test and package (ARM64)
+    needs: start
+    if: >-
+      !cancelled() && (
+        needs.start.outputs.run == 'true'
+        || (needs.start.result == 'skipped' && github.event_name != 'issue_comment'))
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    concurrency:
+      group: ci-${{ needs.start.outputs.number || github.run_id }}
+      cancel-in-progress: ${{ needs.start.outputs.number != '' }}
+    outputs:
+      has_packages: ${{ steps.build.outputs.has_packages }}
+      has_sources: ${{ steps.build.outputs.has_sources }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: ${{ needs.start.outputs.head_sha || github.sha }}
+          persist-credentials: false
+      - if: hashFiles('gizlet.toml') != ''
+        uses: gizlet/.github/.github/actions/version@latest
+      - id: build
+        name: Build, test and package
+        run: |
+          if [[ -f ./scripts/ci.sh ]]; then
+            chmod +x ./scripts/ci.sh
+            ./scripts/ci.sh
+            echo "has_packages=true" >> "$GITHUB_OUTPUT"
+            if [[ -d dist/sources ]] && [[ -n "$(ls -A dist/sources 2>/dev/null)" ]]; then
+              echo "has_sources=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "has_sources=false" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "Skeleton repository initialized; awaiting implementation PR."
+            echo "has_packages=false" >> "$GITHUB_OUTPUT"
+            echo "has_sources=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.build.outputs.has_packages == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gizlet-packages
+          path: dist/*.gzl
+          if-no-files-found: error
+          overwrite: true
+      - if: steps.build.outputs.has_sources == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gizlet-sources
+          path: dist/sources/
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    needs: arm64
+    if: >-
+      !cancelled() && needs.arm64.result == 'success' && needs.arm64.outputs.has_packages == 'true' && (
+        github.event_name == 'push'
+        || (github.event_name == 'workflow_dispatch' && inputs.pull_request_number == ''
+            && (github.ref_type == 'tag' || github.ref == 'refs/heads/main')))
+    permissions:
+      contents: write
+      id-token: write
+    uses: gizlet/.github/.github/workflows/store-channels.yml@latest
+
+  sources:
+    name: Attach notices and corresponding source
+    needs: [arm64, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' && needs.release.outputs.tag != '' && needs.arm64.outputs.has_sources == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: gizlet-sources
+          path: ${{ runner.temp }}/gizlet-sources
+      - name: Upload to this build's release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: gh release upload "$TAG" "$RUNNER_TEMP"/gizlet-sources/* --clobber
+
+  finish:
+    needs: [start, arm64]
+    if: always() && needs.start.outputs.run == 'true'
+    permissions:
+      checks: write
+      contents: read
+      pull-requests: write
+    uses: gizlet/.github/.github/workflows/pr-check-finish.yml@latest
+    with:
+      check_run_id: ${{ needs.start.outputs.check_run_id }}
+      comment_id: ${{ needs.start.outputs.comment_id }}
+      result: ${{ needs.arm64.result }}

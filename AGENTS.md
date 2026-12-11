@@ -1,0 +1,13 @@
+# Gizlet Shared Runtime Contract (Phase 1)
+
+This repository is part of the Gizlet Schema 3 `kind = "runtime"` architecture.
+
+## Invariants
+1. **Debian snapshot alignment**: Always build against Debian `forky` arm64 snapshot `20261208T000000Z` (matching `gizlet/os/runtime/packages.json`).
+2. **No duplicate system libraries**: NEVER bundle `libc6`, `ld-linux-aarch64.so.1`, Mesa (`libEGL*`, `libGLES*`, `libgbm*`, `libdrm*`, `dri/*`), ALSA (`libasound*`), or `libSDL2*` inside `runtime.sqfs`. All `runtime-*` packages share Gizlet OS `Runtime 1` (`GIZLET_RUNTIME_1`, default `/data/device/runtime/1`) and bind `Runtime 1/lib/ld-linux-aarch64.so.1` to `/lib/ld-linux-aarch64.so.1` inside their container/namespace (or run through `Runtime 1/bin/gizlet-run`).
+3. **Schema 3 `kind = "runtime"`**: `gizlet.toml` sets `kind = "runtime"`, `runtime = 1`, `[[packages]]` sets `rootfs = "runtime.sqfs"` (plus `entry` for runnable runners, or `mount_names` for engine runtimes), and `manifest.json` emits `"schema": 3`.
+4. **Unified Runner CLI** (for runnable runners):
+   `<entry> run --dir=<app_or_payload_dir> --entry=<manifest.entry> --save=<save_dir> [-- <manifest.args...>]`
+   Reads `GIZLET_APP_ID`, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR`, `GIZLET_RUNTIME_1`, `GIZLET_RUNNER_ROOT`, `GIZLET_PAYLOAD_ROOT`, `GIZLET_RUNTIMES_JSON`.
+5. **Phase 1 execution model**: Uses the current Gizlet OS root mount model (compatible with future Phase 2 `no-root` unprivileged namespaces). Never leave background processes or `/dev/uinput` virtual devices behind on exit.
+6. **Compliance**: Ship `NOTICE.md` and `-source.tar` in `dist/sources/` for all GPL/LGPL and Debian components included in the package.
