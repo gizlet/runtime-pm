@@ -1,0 +1,29 @@
+module(name = "gizlet_runtime_pm")
+
+bazel_dep(name = "gizlet_os", version = "0.0.0")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_rust", version = "0.75.0")
+archive_override(
+    module_name = "gizlet_os",
+    integrity = "sha256-lSJZG4Mh4PPwxMRcfs5Ykzf+2nsErLgWOEHyevPxlI0=",
+    strip_prefix = "os-d5a50933b374918d328e13f5604b514b26dc565f",
+    urls = ["https://github.com/gizlet/os/archive/d5a50933b374918d328e13f5604b514b26dc565f.tar.gz"],
+)
+
+rust = use_extension("@rules_rust//rust:extensions.bzl", "rust")
+rust.toolchain(
+    edition = "2024",
+    versions = ["1.100.0"],
+)
+use_repo(rust, "rust_toolchains")
+
+register_toolchains("@rust_toolchains//:all")
+
+krun = use_extension("@gizlet_os//devops/bazel/krun:repositories.bzl", "krun_repositories")
+use_repo(krun, "rust_std_aarch64_unknown_linux_musl")
+
+upstream = use_extension("//runtime:upstream.bzl", "upstream")
+use_repo(upstream, "pm_crates", "upstream_archives")
+
+debian = use_extension("//runtime:debian.bzl", "debian")
+use_repo(debian, "bookworm", "forky_rt1", "forky_runtime")

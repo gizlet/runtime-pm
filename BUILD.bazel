@@ -1,0 +1,44 @@
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.lock",
+    "Cargo.toml",
+    "LICENSE",
+    "gizlet.toml",
+    "upstream.env",
+])
+
+filegroup(
+    name = "src",
+    srcs = glob(["src/**"]),
+)
+
+filegroup(
+    name = "overlay",
+    srcs = glob(["overlay/**"]),
+)
+
+alias(
+    name = "pm",
+    actual = "//runtime:pm",
+)
+
+alias(
+    name = "runtime",
+    actual = "//runtime:runtime",
+)
+
+alias(
+    name = "gptokeyb2-license",
+    actual = "//runtime:gptokeyb2-license",
+)
+
+alias(
+    name = "gl4es-license",
+    actual = "//runtime:gl4es-license",
+)
+
+alias(
+    name = "rt1-fixture",
+    actual = "//runtime:rt1-fixture",
+)

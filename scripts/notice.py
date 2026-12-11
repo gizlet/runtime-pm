@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Writes NOTICE.md for io.gizlet.runtime-pm: included components, licenses, and corresponding source."""
+"""Writes NOTICE.md for io.gizlet.runtime-pm from upstream.env and Bazel runtime metadata."""
 
+import json
 from pathlib import Path
-import re
 import sys
 
 
@@ -17,38 +17,24 @@ def parse_env(path: Path) -> dict[str, str]:
     return vals
 
 
-def licenses(runtime: Path, package: str) -> str:
-    copyright_file = runtime / "usr/share/doc" / package / "copyright"
-    if not copyright_file.is_file():
-        return ""
-    found: list[str] = []
-    for match in re.finditer(r"^License:\s*(\S.*)$", copyright_file.read_text(errors="replace"), re.M):
-        name = match.group(1).strip()
-        if name not in found:
-            found.append(name)
-    return ", ".join(found[:6])
-
-
 def main() -> None:
-    if len(sys.argv) != 6:
-        sys.exit(f"usage: {sys.argv[0]} PROJECT RUNTIME SOURCES_LIST VERSION OUTPUT")
+    if len(sys.argv) != 5:
+        sys.exit(f"usage: {sys.argv[0]} UPSTREAM_ENV RUNTIME_META_JSON VERSION OUTPUT")
 
-    project, runtime, sources_list, version, output = (
+    env_path, meta_path, version, output = (
         Path(sys.argv[1]),
         Path(sys.argv[2]),
-        Path(sys.argv[3]),
-        sys.argv[4],
-        Path(sys.argv[5]),
+        sys.argv[3],
+        Path(sys.argv[4]),
     )
-    env = parse_env(project / "upstream.env")
+    env = parse_env(env_path)
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
     snapshot = env["DEBIAN_SNAPSHOT"]
     gptk_ver = env["GPTOKEYB2_VERSION"]
     gl4es_commit = env["GL4ES_COMMIT"]
-    sources = [line.strip() for line in sources_list.read_text(encoding="utf-8").splitlines() if line.strip()]
+    sources: list[str] = meta["sources"]
+    installed: list[dict[str, str]] = meta["installed"]
     release = f"https://github.com/gizlet/runtime-pm/releases/tag/v{version}"
-
-    doc_dir = runtime / "usr/share/doc"
-    installed = sorted(p.name for p in doc_dir.iterdir() if p.is_dir()) if doc_dir.is_dir() else []
 
     lines = [
         f"# PortMaster Runtime (io.gizlet.runtime-pm) {version}: notices",
@@ -73,7 +59,7 @@ def main() -> None:
         f"The complete corresponding source is attached to {release} as",
         f"`io.gizlet.runtime-pm-{version}-source.tar`, containing the pinned upstream tarballs",
         "(`gptokeyb2`, `gl4es`), every Debian source package listed below, and this repository's",
-        "build scripts and Rust runner source.",
+        "build definitions and Rust runner source.",
         "",
         "| Debian source package | Version |",
         "| --- | --- |",
@@ -89,9 +75,12 @@ def main() -> None:
         "| Package | Licenses (from its copyright file) |",
         "| --- | --- |",
     ]
-    for package in installed:
-        lines.append(f"| {package} | {licenses(runtime, package) or 'see its copyright file'} |")
+    for item in installed:
+        pkg = item["package"]
+        lic = item.get("licenses") or "see its copyright file"
+        lines.append(f"| {pkg} | {lic} |")
 
+    output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 

@@ -1,0 +1,24 @@
+{
+ "snapshot": "20261208T000000Z",
+ "suite": "forky",
+ "architecture": "arm64",
+ "required": false,
+ "packages": [
+  "libc6",
+  "libegl1",
+  "libegl-mesa0",
+  "libgles2",
+  "libgbm1",
+  "libdrm2",
+  "libgl1-mesa-dri",
+  "mesa-libgallium",
+  "libasound2t64",
+  "libsdl2-2.0-0",
+  "libevdev2",
+  "libstdc++6",
+  "libgcc-s1",
+  "zlib1g"
+ ],
+ "prefer": {},
+ "exclude": []
+}
