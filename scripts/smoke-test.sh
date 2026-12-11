@@ -399,4 +399,159 @@ fi
 [ "$(cat /data/profiles/.pm_smoke_keep)" = "keep-me" ] || fail "cleanup touched /data/profiles!"
 [ -c /dev/null ] || fail "cleanup affected /dev!"
 
+step "Smoke test unprivileged pm run (UID 20000, NoNewPrivs=1, CLONE_NEWUSER, userxattr OverlayFS, GIZLET_BROKER)"
+chmod 0755 "$work"
+chmod -R a+rX "$rt1" "$rootfs" "$port" "$frt" "$mock_bin" "$pkg"
+unpriv_save=$work/unpriv_save
+unpriv_save2=$work/unpriv_save2
+mkdir -p "$unpriv_save" "$unpriv_save2"
+chown 20000:20000 "$unpriv_save" "$unpriv_save2"
+chmod 0700 "$unpriv_save" "$unpriv_save2"
+
+unpriv_port=$work/unpriv_port
+mkdir -p "$unpriv_port"
+printf 'unpriv-ro\n' > "$unpriv_port/ro_file.txt"
+cat > "$unpriv_port/unpriv_entry.sh" <<'EOF'
+#!/bin/bash
+set -eu
+
+[ "$(id -u)" -eq 0 ] || { echo "expected container uid 0, got $(id -u)" >&2; exit 1; }
+grep -Eq '^[[:space:]]*0[[:space:]]+20000[[:space:]]+1$' /proc/self/uid_map || {
+    echo "unexpected uid_map: $(cat /proc/self/uid_map)" >&2
+    exit 1
+}
+grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status || {
+    echo "expected NoNewPrivs: 1" >&2
+    exit 1
+}
+[ -n "${GIZLET_BROKER:-}" ] || { echo "GIZLET_BROKER was stripped" >&2; exit 1; }
+[ -S "$GIZLET_BROKER" ] || { echo "GIZLET_BROKER is not a socket inside container: $GIZLET_BROKER" >&2; exit 1; }
+
+source "$controlfolder/control.txt"
+[ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"
+get_controls
+
+mkdir -p "$GAMEDIR/rt_mnt"
+mount "$controlfolder/libs/frt_3.5.2.squashfs" "$GAMEDIR/rt_mnt"
+[ "$("$GAMEDIR/rt_mnt/bin/godot")" = "frt-ok" ] || { echo "unpriv engine runtime bind mount failed" >&2; exit 1; }
+umount "$GAMEDIR/rt_mnt"
+
+[ "$(cat "$GAMEDIR/ro_file.txt")" = "unpriv-ro" ] || { echo "unpriv lowerdir unreadable" >&2; exit 1; }
+printf 'unpriv-overlay-write\n' > "$GAMEDIR/ro_file.txt"
+printf 'unpriv-created\n' > "$GAMEDIR/created.txt"
+printf 'unpriv-save\n' > "$GIZLET_SAVE_DIR/marker.txt"
+pm_finish
+EOF
+chmod 0755 "$unpriv_port/unpriv_entry.sh"
+chmod -R a+rX,a-w "$unpriv_port"
+
+broker_dir=$work/broker
+mkdir -p "$broker_dir"
+chmod 0711 "$broker_dir"
+broker_sock=$broker_dir/test.sock
+
+python3 - "$broker_sock" "$mock_bin:$PATH" "$rt1" "$rootfs" "$runtimes_json" "$pkg/bin/pm" "$unpriv_port" "$unpriv_save" "$unpriv_save2" <<'PY'
+import ctypes, os, signal, socket, subprocess, sys, time
+
+broker_sock, path_env, rt1, rootfs, rt_json, pm_bin, port_dir, save1, save2 = sys.argv[1:]
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(broker_sock)
+srv.listen(1)
+os.chown(broker_sock, 20000, 20000)
+os.chmod(broker_sock, 0o600)
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+PR_SET_NO_NEW_PRIVS = 38
+
+def drop_privs():
+    os.setgid(20000)
+    os.setuid(20000)
+    os.umask(0o007)
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+base_env = {
+    "PATH": path_env,
+    "GIZLET_APP_ID": "io.gizlet.unpriv_port",
+    "GIZLET_RUNTIME_1": rt1,
+    "GIZLET_RUNTIMES_JSON": rt_json,
+    "GIZLET_BROKER": broker_sock,
+}
+
+# 4a: With GIZLET_RUNNER_ROOT set
+env1 = dict(base_env, GIZLET_RUNNER_ROOT=rootfs)
+res = subprocess.run(
+    [pm_bin, "run", f"--dir={port_dir}", "--entry=unpriv_entry.sh", f"--save={save1}"],
+    env=env1,
+    preexec_fn=drop_privs,
+)
+assert res.returncode == 0, f"unpriv GIZLET_RUNNER_ROOT run failed: {res.returncode}"
+
+# 4b: Self-mounted runner root without GIZLET_RUNNER_ROOT (invoked from unpacked rootfs/usr/bin/pm)
+pm_in_rootfs = os.path.join(rootfs, "usr/bin/pm")
+res2 = subprocess.run(
+    [pm_in_rootfs, "run", f"--dir={port_dir}", "--entry=unpriv_entry.sh", f"--save={save2}"],
+    env=base_env,
+    preexec_fn=drop_privs,
+)
+assert res2.returncode == 0, f"unpriv mounted-root run failed: {res2.returncode}"
+
+srv.close()
+PY
+
+[ "$(cat "$unpriv_port/ro_file.txt")" = "unpriv-ro" ] || fail "unpriv OverlayFS mutated lowerdir!"
+[ ! -e "$unpriv_port/created.txt" ] || fail "unpriv OverlayFS leaked created file!"
+[ "$(cat "$unpriv_save/upper/ro_file.txt")" = "unpriv-overlay-write" ] || fail "unpriv upper missing modified file"
+[ "$(cat "$unpriv_save/upper/created.txt")" = "unpriv-created" ] || fail "unpriv upper missing created file"
+[ "$(cat "$unpriv_save/marker.txt")" = "unpriv-save" ] || fail "unpriv save marker missing"
+[ "$(cat "$unpriv_save2/upper/ro_file.txt")" = "unpriv-overlay-write" ] || fail "unpriv mounted-root upper missing modified file"
+
+unpriv_save3=$work/unpriv_save3
+mkdir -p "$unpriv_save3"
+chown 20000:20000 "$unpriv_save3"
+chmod 0700 "$unpriv_save3"
+
+python3 - "$mock_bin:$PATH" "$rt1" "$rootfs" "$pkg/bin/pm" "$port" "$unpriv_save3" <<'PY'
+import ctypes, os, signal, subprocess, sys, time
+
+path_env, rt1, rootfs, pm_bin, port_dir, save3 = sys.argv[1:]
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+PR_SET_NO_NEW_PRIVS = 38
+
+def drop_privs():
+    os.setgid(20000)
+    os.setuid(20000)
+    os.umask(0o007)
+    if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+proc = subprocess.Popen(
+    [pm_bin, "run", f"--dir={port_dir}", "--entry=hang.sh", f"--save={save3}"],
+    env={
+        "PATH": path_env,
+        "GIZLET_APP_ID": "io.gizlet.unpriv_hang",
+        "GIZLET_RUNTIME_1": rt1,
+        "GIZLET_RUNNER_ROOT": rootfs,
+    },
+    preexec_fn=drop_privs,
+)
+ready = os.path.join(save3, "ready")
+for _ in range(100):
+    if os.path.exists(ready):
+        break
+    assert proc.poll() is None, f"unpriv hang exited early: {proc.returncode}"
+    time.sleep(0.1)
+assert os.path.exists(ready), "timed out waiting for unpriv hang ready"
+proc.send_signal(signal.SIGTERM)
+rc = proc.wait(timeout=10)
+assert rc == 143, f"expected unpriv SIGTERM exit 143, got {rc}"
+PY
+
+if pgrep -f "hang.sh" >/dev/null 2>&1; then
+    fail "unpriv hang.sh survived after pm exited"
+fi
+
 echo "smoke-test.sh: all checks passed"

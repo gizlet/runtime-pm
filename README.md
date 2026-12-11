@@ -3,3 +3,9 @@
 Package ID: `io.gizlet.runtime-pm` (`kind = "runtime"`, Schema 3)
 
 Shared `kind = "runtime"` PortMaster base layer (`io.gizlet.runtime-pm`): Rust `pm` runner (`pm run --dir --entry --save`), `$controlfolder` compatibility shims (`control.txt`, `device_info.txt`, `mod_GizletOS.txt`, `mount`/`harbourmaster` shims), `gptokeyb2`, and `gl4es`, reusing Gizlet OS `Runtime 1` without bundling duplicate `libc6`/Mesa/ALSA/SDL2.
+
+## Execution Model
+
+- **Unprivileged Gizlet OS apps (`UID >= 20000`, `NoNewPrivs=1`)**: `pm` enters `CLONE_NEWUSER | CLONE_NEWPID` (writing `setgroups=deny`, `uid_map`, `gid_map`), creates `CLONE_NEWNS` as namespace PID 1, stages under `/tmp` when `/run` is not writable, mounts OverlayFS with `userxattr`, preserves locked host mount flags across `remount_ro`, skips inaccessible host paths like `/data/profiles`, and bind-mounts/preserves `GIZLET_BROKER` so brokered `gizlet` CLI calls work inside the container.
+- **Root mode**: Standalone execution as `root` uses `CLONE_NEWPID | CLONE_NEWNS` directly (loop-mounting `runtime.sqfs` if `GIZLET_RUNNER_ROOT` is unset).
+- **`gptokeyb2` & `/dev/uinput`**: `/dev/uinput` stays `0600 root:root` under Gizlet OS unprivileged execution. `gptokeyb2 -v` and `-d` succeed without opening `/dev/uinput`; background `gptokeyb2` launches tolerate `EACCES` on `/dev/uinput` cleanly without breaking ports or leaving stray processes, and `pm_finish` handles missing/exited `gptokeyb2` cleanly.

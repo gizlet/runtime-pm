@@ -33,6 +33,7 @@ pub struct EnvConfig {
     pub input_config: Option<PathBuf>,
     pub sdl_videodriver: Option<String>,
     pub sdl_audiodriver: Option<String>,
+    pub broker: Option<PathBuf>,
 }
 
 /// Complete validated invocation for `pm run`.
@@ -258,6 +259,7 @@ pub fn env_config_from_map(map: &HashMap<String, String>) -> Result<EnvConfig, S
         input_config: non_empty_env(map, "GIZLET_INPUT_CONFIG").map(PathBuf::from),
         sdl_videodriver: non_empty_env(map, "SDL_VIDEODRIVER"),
         sdl_audiodriver: non_empty_env(map, "SDL_AUDIODRIVER"),
+        broker: non_empty_env(map, "GIZLET_BROKER").map(PathBuf::from),
     })
 }
 
@@ -395,6 +397,10 @@ mod tests {
             "GIZLET_RUNTIMES_JSON".into(),
             r#"[{"id":"io.gizlet.runtime-frt","mount_names":["frt_3.5.2.squashfs"],"path":"/run/gizlet/mnt/io.gizlet.runtime-frt"}]"#.into(),
         );
+        map.insert(
+            "GIZLET_BROKER".into(),
+            "/run/gizlet/broker/0123456789abcdef.sock".into(),
+        );
         let env = env_config_from_map(&map).unwrap();
         let cmd = parse_args(&s(&["run", "--entry=launch.sh"]), env).unwrap();
         let Command::Run(cfg) = cmd else {
@@ -407,6 +413,10 @@ mod tests {
         assert_eq!(
             cfg.env.runner_root,
             Some(PathBuf::from("/run/gizlet/mnt/io.gizlet.runtime-pm"))
+        );
+        assert_eq!(
+            cfg.env.broker,
+            Some(PathBuf::from("/run/gizlet/broker/0123456789abcdef.sock"))
         );
         assert_eq!(cfg.env.runtimes.len(), 1);
         assert_eq!(cfg.env.runtimes[0].mount_names, vec!["frt_3.5.2.squashfs"]);
