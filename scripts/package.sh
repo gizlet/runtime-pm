@@ -108,6 +108,8 @@ tar -xzf "$gl4es_tar" -C "$build_dir/build/root/gl4es" --strip-components=1
 in_chroot "$build_dir/build" '
     set -eu
     cd /root/gptokeyb2
+    # Upstream gptokeyb2 enables -Werror; Debian forky GCC trips on -Werror=unused-but-set-variable.
+    sed -i "s/ -Werror)/)/g" CMakeLists.txt
     mkdir -p build && cd build
     cmake .. -GNinja -DCMAKE_BUILD_TYPE=Release \
         -DLIBEVDEV_INCLUDE_DIR=/usr/include/libevdev-1.0 \
