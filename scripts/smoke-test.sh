@@ -447,25 +447,304 @@ make_marked(deep / "big_chmod.bin", 5 * 1024 * 1024, b"CHMOD-HEAD", b"CHMOD-TAIL
 make_marked(deep / "big_trunc.bin", 5 * 1024 * 1024, b"TRUNC-PREFIX-XYZ", b"TRUNC-TAIL")
 make_marked(deep / "big_utime.bin", 5 * 1024 * 1024, b"UTIME-HEAD", b"UTIME-TAIL")
 make_marked(deep / "enospc_6m.bin", 6 * 1024 * 1024, b"ENOSPC-HEAD", b"ENOSPC-TAIL-INTACT")
+make_marked(deep / "concurrent_5m.bin", 5 * 1024 * 1024, b"CONC-HEAD-012345", b"CONC-TAIL-012345")
+make_marked(deep / "fork_a_12m.bin", 12 * 1024 * 1024, b"FORK-A-HEAD-0123", b"FORK-A-TAIL-0123")
+make_marked(deep / "fork_b_5m.bin", 5 * 1024 * 1024, b"FORK-B-HEAD-0123", b"FORK-B-TAIL-0123")
+
+(base / "static_cfg.ini").write_text("static-before\n", encoding="utf-8")
+(deep / "static_nested.txt").write_text("nested-before\n", encoding="utf-8")
 
 with (base / "bulk" / "filler_32m.bin").open("wb") as f:
     f.truncate(32 * 1024 * 1024)
 PY
 
+cat > "$work/static_probe.c" <<'EOF'
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static int sys_openat(int dfd, const char *p, int flags, mode_t mode) {
+    return (int)syscall(SYS_openat, dfd, p, flags, (unsigned int)mode);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) {
+        return 2;
+    }
+    const char *gd = argv[1];
+    char p1[1024], p2[1024];
+    snprintf(p1, sizeof(p1), "%s/static_cfg.ini", gd);
+    snprintf(p2, sizeof(p2), "%s/sub/deep/static_nested.txt", gd);
+
+    int fd1 = sys_openat(AT_FDCWD, p1, O_RDWR, 0);
+    if (fd1 < 0) {
+        perror("static SYS_openat static_cfg.ini");
+        return 1;
+    }
+    const char *msg1 = "static-wrote!\n";
+    if ((long)syscall(SYS_lseek, fd1, 0, SEEK_SET) != 0 ||
+        (long)syscall(SYS_write, fd1, msg1, strlen(msg1)) != (long)strlen(msg1)) {
+        perror("static write p1");
+        return 1;
+    }
+    syscall(SYS_close, fd1);
+
+    int fd2 = sys_openat(AT_FDCWD, p2, O_WRONLY | O_APPEND, 0);
+    if (fd2 < 0) {
+        perror("static SYS_openat static_nested.txt");
+        return 1;
+    }
+    const char *msg2 = "static-append\n";
+    if ((long)syscall(SYS_write, fd2, msg2, strlen(msg2)) != (long)strlen(msg2)) {
+        perror("static write p2");
+        return 1;
+    }
+    syscall(SYS_close, fd2);
+
+    if (syscall(SYS_fchmodat, AT_FDCWD, p2, 0640, 0) != 0) {
+        perror("static SYS_fchmodat static_nested.txt");
+        return 1;
+    }
+    return 0;
+}
+EOF
+gcc -static -std=gnu11 -O2 "$work/static_probe.c" -o "$unpriv_port/static_probe"
+if readelf -l "$unpriv_port/static_probe" | grep -q 'INTERP'; then
+    fail "static_probe is unexpectedly dynamically linked"
+fi
+chmod 0755 "$unpriv_port/static_probe"
+
 cat > "$work/cow_probe.c" <<'EOF'
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static void die(const char *msg) {
     perror(msg);
     exit(1);
+}
+
+struct fork_thread_arg {
+    const char *path;
+    int start_fd;
+    volatile int started;
+    volatile int done;
+};
+
+static void *fork_worker_fn(void *raw) {
+    struct fork_thread_arg *arg = (struct fork_thread_arg *)raw;
+    char ch = 0;
+    while (read(arg->start_fd, &ch, 1) < 0 && errno == EINTR) {}
+    arg->started = 1;
+    int fd = open(arg->path, O_RDWR);
+    if (fd < 0) {
+        perror("thread open fork_a_12m.bin");
+        arg->done = -1;
+        return NULL;
+    }
+    if (lseek(fd, 16, SEEK_SET) != 16 || write(fd, "THREAD-A-OK!", 12) != 12) {
+        perror("thread write fork_a_12m.bin");
+        close(fd);
+        arg->done = -1;
+        return NULL;
+    }
+    close(fd);
+    arg->done = 1;
+    return NULL;
+}
+
+static int test_concurrent_first_write(const char *path) {
+    int go_pipe[2];
+    if (pipe(go_pipe) != 0) die("pipe");
+    pid_t pids[4];
+    for (int i = 0; i < 4; i++) {
+        pid_t p = fork();
+        if (p < 0) die("fork concurrent");
+        if (p == 0) {
+            close(go_pipe[1]);
+            char ch = 0;
+            if (read(go_pipe[0], &ch, 1) != 1) _exit(2);
+            close(go_pipe[0]);
+
+            int fd = open(path, O_RDWR);
+            if (fd < 0) {
+                perror("concurrent open O_RDWR");
+                _exit(3);
+            }
+            char slot[32];
+            snprintf(slot, sizeof(slot), "SLOT-%02d-UPDATED!", i);
+            off_t off = 16 + (off_t)i * 32;
+            if (lseek(fd, off, SEEK_SET) != off || write(fd, slot, 16) != 16) {
+                perror("concurrent write");
+                close(fd);
+                _exit(4);
+            }
+            close(fd);
+            _exit(0);
+        }
+        pids[i] = p;
+    }
+    close(go_pipe[0]);
+    if (write(go_pipe[1], "GO!!", 4) != 4) die("write go_pipe");
+    close(go_pipe[1]);
+
+    for (int i = 0; i < 4; i++) {
+        int status = 0;
+        if (waitpid(pids[i], &status, 0) < 0) die("waitpid concurrent");
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "concurrent child %d failed status=%d\n", i, status);
+            return 1;
+        }
+    }
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) die("reopen concurrent");
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size != 5LL * 1024 * 1024) {
+        fprintf(stderr, "concurrent size mismatch\n");
+        return 1;
+    }
+    char hdr[256];
+    if (read(fd, hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) die("read concurrent hdr");
+    if (memcmp(hdr, "CONC-HEAD-012345", 16) != 0) {
+        fprintf(stderr, "concurrent header corrupted\n");
+        return 1;
+    }
+    for (int i = 0; i < 4; i++) {
+        char expected[32];
+        snprintf(expected, sizeof(expected), "SLOT-%02d-UPDATED!", i);
+        if (memcmp(hdr + 16 + i * 32, expected, 16) != 0) {
+            fprintf(stderr, "concurrent slot %d lost due to copy-up race!\n", i);
+            return 1;
+        }
+    }
+    char tail[16];
+    if (lseek(fd, st.st_size - 16, SEEK_SET) < 0 || read(fd, tail, 16) != 16) die("read concurrent tail");
+    if (memcmp(tail, "CONC-TAIL-012345", 16) != 0) {
+        fprintf(stderr, "concurrent tail corrupted\n");
+        return 1;
+    }
+    close(fd);
+    return 0;
+}
+
+static int test_fork_during_cow(const char *gd) {
+    char path_a[1024], path_b[1024];
+    snprintf(path_a, sizeof(path_a), "%s/sub/deep/fork_a_12m.bin", gd);
+    snprintf(path_b, sizeof(path_b), "%s/sub/deep/fork_b_5m.bin", gd);
+
+    int start_pipe[2];
+    if (pipe(start_pipe) != 0) die("pipe fork test");
+    struct fork_thread_arg arg = {
+        .path = path_a,
+        .start_fd = start_pipe[0],
+        .started = 0,
+        .done = 0,
+    };
+    pthread_t th;
+    if (pthread_create(&th, NULL, fork_worker_fn, &arg) != 0) die("pthread_create");
+
+    if (write(start_pipe[1], "1", 1) != 1) die("write start_pipe");
+    while (!arg.started) {
+        struct timespec ts = {0, 50000};
+        nanosleep(&ts, NULL);
+    }
+    char deep_dir[1024];
+    snprintf(deep_dir, sizeof(deep_dir), "%s/sub/deep", gd);
+    int saw_temp = 0;
+    for (int poll_i = 0; poll_i < 2000 && !arg.done && !saw_temp; poll_i++) {
+        DIR *d = opendir(deep_dir);
+        if (d != NULL) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (strncmp(ent->d_name, ".pm-cow.", 8) == 0) {
+                    saw_temp = 1;
+                    break;
+                }
+            }
+            closedir(d);
+        }
+        if (!saw_temp) {
+            struct timespec ts = {0, 100000};
+            nanosleep(&ts, NULL);
+        }
+    }
+
+    pid_t child = fork();
+    if (child < 0) die("fork during cow");
+    if (child == 0) {
+        int fd = open(path_b, O_RDWR);
+        if (fd < 0) _exit(10);
+        if (lseek(fd, 16, SEEK_SET) != 16 || write(fd, "FORK-CHILD-OK!", 14) != 14) {
+            close(fd);
+            _exit(11);
+        }
+        close(fd);
+        _exit(0);
+    }
+
+    int done_ok = 0;
+    for (int i = 0; i < 200; i++) {
+        int status = 0;
+        pid_t rc = waitpid(child, &status, WNOHANG);
+        if (rc == child) {
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                fprintf(stderr, "fork-during-cow child failed status=%d\n", status);
+                return 1;
+            }
+            done_ok = 1;
+            break;
+        }
+        struct timespec wait_ts = {0, 25000000};
+        nanosleep(&wait_ts, NULL);
+    }
+    if (!done_ok) {
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        fprintf(stderr, "fork-during-cow child deadlocked on inherited cow lock!\n");
+        return 1;
+    }
+
+    pthread_join(th, NULL);
+    close(start_pipe[0]);
+    close(start_pipe[1]);
+    if (arg.done != 1) {
+        fprintf(stderr, "fork worker thread failed\n");
+        return 1;
+    }
+
+    char buf[32];
+    int fda = open(path_a, O_RDONLY);
+    if (fda < 0 || lseek(fda, 0, SEEK_SET) != 0 || read(fda, buf, 28) != 28) die("verify fork_a");
+    if (memcmp(buf, "FORK-A-HEAD-0123THREAD-A-OK!", 28) != 0) {
+        fprintf(stderr, "fork_a content mismatch\n");
+        return 1;
+    }
+    close(fda);
+
+    int fdb = open(path_b, O_RDONLY);
+    if (fdb < 0 || lseek(fdb, 0, SEEK_SET) != 0 || read(fdb, buf, 30) != 30) die("verify fork_b");
+    if (memcmp(buf, "FORK-B-HEAD-0123FORK-CHILD-OK!", 30) != 0) {
+        fprintf(stderr, "fork_b content mismatch\n");
+        return 1;
+    }
+    close(fdb);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -483,6 +762,12 @@ int main(int argc, char **argv) {
             return 1;
         }
         return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--concurrent") == 0) {
+        return test_concurrent_first_write(argv[2]);
+    }
+    if (argc == 3 && strcmp(argv[1], "--fork-during-cow") == 0) {
+        return test_fork_during_cow(argv[2]);
     }
 
     if (argc != 2) {
@@ -552,7 +837,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 EOF
-gcc -std=gnu11 -O2 -D_FORTIFY_SOURCE=2 "$work/cow_probe.c" -o "$unpriv_port/cow_probe"
+gcc -std=gnu11 -O2 -D_FORTIFY_SOURCE=2 -pthread "$work/cow_probe.c" -o "$unpriv_port/cow_probe"
 chmod 0755 "$unpriv_port/cow_probe"
 
 cat > "$unpriv_port/unpriv_entry.sh" <<'EOF'
@@ -597,6 +882,21 @@ printf 'unpriv-save\n' > "$GIZLET_SAVE_DIR/marker.txt"
 
 # Exercise C open(O_RDWR), fopen(a), freopen(r+), symlink preservation, >4 MiB & >32 MiB lowerdir.
 "$GAMEDIR/cow_probe" "$GAMEDIR"
+"$GAMEDIR/cow_probe" --concurrent "$GAMEDIR/sub/deep/concurrent_5m.bin"
+"$GAMEDIR/cow_probe" --fork-during-cow "$GAMEDIR"
+"$GAMEDIR/static_probe" "$GAMEDIR"
+grep -q "static-wrote!" "$GAMEDIR/static_cfg.ini" || {
+    echo "static binary write to lower config failed" >&2
+    exit 1
+}
+[ "$(stat -c %a "$GAMEDIR/sub/deep/static_nested.txt")" = "640" ] || {
+    echo "static binary SYS_fchmodat failed" >&2
+    exit 1
+}
+grep -q "static-append" "$GAMEDIR/sub/deep/static_nested.txt" || {
+    echo "static binary append failed" >&2
+    exit 1
+}
 [ "$(cat "$GAMEDIR/sub/deep/ro_fopen.txt")" = "fopen-init:appended" ] || {
     echo "fopen(a) failed on lower file" >&2
     exit 1

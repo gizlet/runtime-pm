@@ -31,11 +31,13 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/futex.h>
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -51,6 +53,7 @@
 
 static uint32_t g_cow_lock = 0;
 static uint64_t g_cow_seq = 0;
+static int g_active_lock_fd = -1;
 static __thread int g_in_cow = 0;
 
 /* Cached real libc function addresses resolved via dlsym(RTLD_NEXT, ...). */
@@ -101,18 +104,22 @@ static void *resolve_sym(void **slot, const char *name) {
     } while (0)
 
 static void cow_after_fork(void) {
+    int saved = errno;
+    int fd = __atomic_load_n(&g_active_lock_fd, __ATOMIC_RELAXED);
+    if (fd >= 0) {
+        (void)syscall(SYS_close, fd);
+        __atomic_store_n(&g_active_lock_fd, -1, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&g_cow_lock, 0, __ATOMIC_RELAXED);
     g_in_cow = 0;
+    errno = saved;
 }
 
 __attribute__((constructor))
 static void pm_cow_init(void) {
     int saved = errno;
-    void *atfork_ptr = dlsym(RTLD_DEFAULT, "pthread_atfork");
-    if (atfork_ptr != NULL) {
-        int (*atfork_fn)(void (*)(void), void (*)(void), void (*)(void));
-        memcpy(&atfork_fn, &atfork_ptr, sizeof(atfork_fn));
-        (void)atfork_fn(NULL, NULL, cow_after_fork);
+    if (pthread_atfork(NULL, NULL, cow_after_fork) != 0) {
+        abort();
     }
     (void)resolve_sym(&g_real_open, "open");
     (void)resolve_sym(&g_real_open64, "open64");
@@ -197,6 +204,53 @@ static int raw_renameat(int odfd, const char *op, int ndfd, const char *np) {
 
 static int raw_unlinkat(int dfd, const char *path, int flags) {
     return (int)syscall(SYS_unlinkat, dfd, path, flags);
+}
+
+static int raw_flock(int fd, int op) {
+    for (;;) {
+        int rc = (int)syscall(SYS_flock, fd, op);
+        if (rc == 0) {
+            return 0;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return -1;
+    }
+}
+
+static int cow_lock_enter(int *lock_fd_out) {
+    cow_lock();
+    int fd = raw_openat(AT_FDCWD, "/tmp/.pm-cow.lock",
+                        O_CREAT | O_RDWR | O_CLOEXEC, 0666U);
+    if (fd < 0) {
+        int saved = errno;
+        cow_unlock();
+        errno = saved;
+        return -1;
+    }
+    __atomic_store_n(&g_active_lock_fd, fd, __ATOMIC_RELEASE);
+    if (raw_flock(fd, LOCK_EX) != 0) {
+        int saved = errno;
+        __atomic_store_n(&g_active_lock_fd, -1, __ATOMIC_RELEASE);
+        (void)raw_close(fd);
+        cow_unlock();
+        errno = saved;
+        return -1;
+    }
+    *lock_fd_out = fd;
+    return 0;
+}
+
+static void cow_lock_exit(int lock_fd) {
+    int saved = errno;
+    __atomic_store_n(&g_active_lock_fd, -1, __ATOMIC_RELEASE);
+    if (lock_fd >= 0) {
+        (void)raw_flock(lock_fd, LOCK_UN);
+        (void)raw_close(lock_fd);
+    }
+    cow_unlock();
+    errno = saved;
 }
 
 static uid_t raw_geteuid(void) {
@@ -551,22 +605,28 @@ static int cow_copy_up(int dirfd, const char *pathname, int follow_final,
         return 1;
     }
 
-    cow_lock();
+    int lock_fd = -1;
+    if (cow_lock_enter(&lock_fd) != 0) {
+        int saved = errno;
+        g_in_cow = 0;
+        errno = saved;
+        return -1;
+    }
 
     struct stat st;
     if (raw_newfstatat(AT_FDCWD, resolved, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-        cow_unlock();
+        cow_lock_exit(lock_fd);
         g_in_cow = 0;
         return 1;
     }
     if (!S_ISREG(st.st_mode)) {
-        cow_unlock();
+        cow_lock_exit(lock_fd);
         g_in_cow = 0;
         return 1;
     }
     if (st.st_uid == my_uid && st.st_gid == my_gid) {
-        /* Another thread/process just completed copy-up while we waited. */
-        cow_unlock();
+        /* Another thread/process completed copy-up while we waited on the lock. */
+        cow_lock_exit(lock_fd);
         g_in_cow = 0;
         return 0;
     }
@@ -584,7 +644,7 @@ static int cow_copy_up(int dirfd, const char *pathname, int follow_final,
         src_fd = raw_openat(AT_FDCWD, resolved, O_RDONLY | O_CLOEXEC, 0);
         if (src_fd < 0) {
             int saved = errno;
-            cow_unlock();
+            cow_lock_exit(lock_fd);
             g_in_cow = 0;
             errno = saved;
             return -1;
@@ -600,7 +660,7 @@ static int cow_copy_up(int dirfd, const char *pathname, int follow_final,
             if (src_fd >= 0) {
                 (void)raw_close(src_fd);
             }
-            cow_unlock();
+            cow_lock_exit(lock_fd);
             g_in_cow = 0;
             errno = ENAMETOOLONG;
             return -1;
@@ -617,7 +677,7 @@ static int cow_copy_up(int dirfd, const char *pathname, int follow_final,
         if (src_fd >= 0) {
             (void)raw_close(src_fd);
         }
-        cow_unlock();
+        cow_lock_exit(lock_fd);
         g_in_cow = 0;
         errno = saved;
         return -1;
@@ -628,7 +688,7 @@ static int cow_copy_up(int dirfd, const char *pathname, int follow_final,
         (void)raw_close(src_fd);
         (void)raw_close(tmp_fd);
         (void)raw_unlinkat(AT_FDCWD, tmp_path, 0);
-        cow_unlock();
+        cow_lock_exit(lock_fd);
         g_in_cow = 0;
         errno = saved;
         return -1;
@@ -643,7 +703,7 @@ static int cow_copy_up(int dirfd, const char *pathname, int follow_final,
         int saved = errno;
         (void)raw_close(tmp_fd);
         (void)raw_unlinkat(AT_FDCWD, tmp_path, 0);
-        cow_unlock();
+        cow_lock_exit(lock_fd);
         g_in_cow = 0;
         errno = saved;
         return -1;
@@ -657,32 +717,22 @@ static int cow_copy_up(int dirfd, const char *pathname, int follow_final,
     if (raw_close(tmp_fd) != 0 && errno != EINTR) {
         int saved = errno;
         (void)raw_unlinkat(AT_FDCWD, tmp_path, 0);
-        cow_unlock();
+        cow_lock_exit(lock_fd);
         g_in_cow = 0;
         errno = saved;
         return -1;
-    }
-
-    /* Check again for cross-process copy-up completion before overwriting. */
-    struct stat cur_st;
-    if (raw_newfstatat(AT_FDCWD, resolved, &cur_st, AT_SYMLINK_NOFOLLOW) == 0 &&
-        cur_st.st_uid == my_uid && cur_st.st_gid == my_gid) {
-        (void)raw_unlinkat(AT_FDCWD, tmp_path, 0);
-        cow_unlock();
-        g_in_cow = 0;
-        return 0;
     }
 
     if (raw_renameat(AT_FDCWD, tmp_path, AT_FDCWD, resolved) != 0) {
         int saved = errno;
         (void)raw_unlinkat(AT_FDCWD, tmp_path, 0);
-        cow_unlock();
+        cow_lock_exit(lock_fd);
         g_in_cow = 0;
         errno = saved;
         return -1;
     }
 
-    cow_unlock();
+    cow_lock_exit(lock_fd);
     g_in_cow = 0;
     return 0;
 }

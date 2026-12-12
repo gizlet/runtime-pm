@@ -29,6 +29,8 @@ mod linux {
     use std::time::{Duration, Instant};
 
     const MS_NOSYMFOLLOW_FLAG: libc::c_ulong = 256;
+    const USERNS_LOWER_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    const USERNS_LOWER_MAX_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
 
     struct SignalMonitor {
         sfd: libc::c_int,
@@ -506,12 +508,54 @@ mod linux {
         Ok(())
     }
 
-    /// Mirrors the full directory hierarchy from `src_root` into a userns-owned
-    /// `tmpfs` lower layer (`dst_root`), stacked above `src_root` in OverlayFS.
-    /// Every directory inode is owned by container `0:0` (`u+rwx`) with zero
-    /// entry/depth/size limits, enabling kernel file creation, unlink, rename,
-    /// and lazy `libpm_cow.so` copy-up across the entire `$GAMEDIR` tree.
-    fn stage_userns_lower_dirs(src_root: &Path, dst_root: &Path) -> Result<(), String> {
+    fn kernel_page_size() -> u64 {
+        let sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if sz > 0 {
+            (sz as u64).max(4096)
+        } else {
+            4096
+        }
+    }
+
+    fn staged_alloc_bytes(file_len: u64, page_size: u64) -> u64 {
+        let data_pages = if file_len == 0 {
+            0
+        } else {
+            file_len.div_ceil(page_size).saturating_mul(page_size)
+        };
+        data_pages.saturating_add(page_size)
+    }
+
+    fn stage_copy_file(src: &Path, dst: &Path, src_mode: u32) -> io::Result<()> {
+        let mut reader = File::open(src)?;
+        let copy_res = (|| -> io::Result<()> {
+            let mut writer = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dst)?;
+            io::copy(&mut reader, &mut writer)?;
+            writer.flush()?;
+            let mode = if src_mode & 0o111 != 0 { 0o755 } else { 0o644 };
+            writer.set_permissions(fs::Permissions::from_mode(mode))?;
+            Ok(())
+        })();
+        if copy_res.is_err() {
+            let _ = fs::remove_file(dst);
+        }
+        copy_res
+    }
+
+    /// Mirrors the full directory hierarchy and small/config regular files (up to
+    /// `USERNS_LOWER_MAX_FILE_BYTES` within a page-aligned `USERNS_LOWER_MAX_ALLOC_BYTES`
+    /// budget) into a userns-owned `tmpfs` lower layer (`dst_root`), stacked above
+    /// `src_root` in OverlayFS.
+    ///
+    /// Small packaged configs/files staged here support native kernel OverlayFS writes
+    /// even for statically linked / Go / direct-syscall writers bypassing `LD_PRELOAD`,
+    /// while remaining larger files stay in `src_root` and are handled atomically on
+    /// demand by `libpm_cow.so`. Incomplete copies are removed on any error so they
+    /// never shadow valid lower assets.
+    fn stage_userns_lower_layer(src_root: &Path, dst_root: &Path) -> Result<(), String> {
         let root_meta = fs::symlink_metadata(src_root)
             .map_err(|e| format!("stat {}: {e}", src_root.display()))?;
         let root_mode = (root_meta.permissions().mode() | 0o700) & 0o0777;
@@ -519,6 +563,7 @@ mod linux {
             .map_err(|e| format!("chmod {}: {e}", dst_root.display()))?;
 
         let mut dir_stack = vec![PathBuf::new()];
+        let mut small_files: Vec<(PathBuf, u64, u32)> = Vec::new();
         while let Some(rel_dir) = dir_stack.pop() {
             let src_dir = if rel_dir.as_os_str().is_empty() {
                 src_root.to_path_buf()
@@ -534,7 +579,8 @@ mod linux {
                 let src_path = entry.path();
                 let meta = fs::symlink_metadata(&src_path)
                     .map_err(|e| format!("stat {}: {e}", src_path.display()))?;
-                if meta.file_type().is_dir() {
+                let ft = meta.file_type();
+                if ft.is_dir() {
                     let dst_path = dst_root.join(&rel_path);
                     fs::create_dir(&dst_path)
                         .map_err(|e| format!("mkdir {}: {e}", dst_path.display()))?;
@@ -542,6 +588,35 @@ mod linux {
                     fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode))
                         .map_err(|e| format!("chmod {}: {e}", dst_path.display()))?;
                     dir_stack.push(rel_path);
+                } else if ft.is_file() && meta.len() <= USERNS_LOWER_MAX_FILE_BYTES {
+                    small_files.push((rel_path, meta.len(), meta.permissions().mode()));
+                }
+            }
+        }
+
+        small_files.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let page_size = kernel_page_size();
+        let mut used_alloc: u64 = 0;
+        for (rel_path, len, src_mode) in small_files {
+            let cost = staged_alloc_bytes(len, page_size);
+            if used_alloc.saturating_add(cost) > USERNS_LOWER_MAX_ALLOC_BYTES {
+                break;
+            }
+            let src_path = src_root.join(&rel_path);
+            let dst_path = dst_root.join(&rel_path);
+            match stage_copy_file(&src_path, &dst_path, src_mode) {
+                Ok(()) => {
+                    used_alloc = used_alloc.saturating_add(cost);
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => {
+                    break;
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "stage {} -> {}: {e}",
+                        src_path.display(),
+                        dst_path.display()
+                    ));
                 }
             }
         }
@@ -1079,18 +1154,18 @@ mod linux {
             let session_dir = staging_root
                 .parent()
                 .ok_or_else(|| "staging_root lacks session parent".to_string())?;
-            let lower_dirs = session_dir.join("lower-dirs");
-            fs::create_dir_all(&lower_dirs)
-                .map_err(|e| format!("mkdir {}: {e}", lower_dirs.display()))?;
+            let lower_rw = session_dir.join("lower-rw");
+            fs::create_dir_all(&lower_rw)
+                .map_err(|e| format!("mkdir {}: {e}", lower_rw.display()))?;
             mount_call(
                 Some("tmpfs"),
-                &lower_dirs,
+                &lower_rw,
                 Some("tmpfs"),
                 libc::MS_NOSUID | libc::MS_NODEV,
                 Some("mode=0755,size=64m"),
             )?;
-            stage_userns_lower_dirs(&cfg.dir, &lower_dirs)?;
-            build_overlay_options(&[&lower_dirs, &cfg.dir], &upper, &work, true)?
+            stage_userns_lower_layer(&cfg.dir, &lower_rw)?;
+            build_overlay_options(&[&lower_rw, &cfg.dir], &upper, &work, true)?
         } else {
             build_overlay_options(&[&cfg.dir], &upper, &work, false)?
         };
@@ -1466,7 +1541,7 @@ mod linux {
         }
 
         #[test]
-        fn lower_dir_mirroring_preserves_full_tree_without_copying_files() {
+        fn lower_layer_staging_preserves_dirs_small_files_page_budget_and_errors() {
             let root = std::env::temp_dir().join(format!("pm-dirs-test-{}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             let src = root.join("src");
@@ -1474,11 +1549,20 @@ mod linux {
             let deep = src.join("a/b/c/d/e");
             fs::create_dir_all(&deep).unwrap();
             fs::create_dir_all(&dst).unwrap();
-            fs::write(deep.join("asset.bin"), b"asset-data").unwrap();
-            std::os::unix::fs::symlink("asset.bin", deep.join("asset_link")).unwrap();
+            fs::write(deep.join("config.ini"), b"setting=1\n").unwrap();
+            std::os::unix::fs::symlink("config.ini", deep.join("config_link")).unwrap();
             fs::set_permissions(&deep, fs::Permissions::from_mode(0o555)).unwrap();
 
-            stage_userns_lower_dirs(&src, &dst).unwrap();
+            // Files exceeding USERNS_LOWER_MAX_FILE_BYTES stay unstaged (handled by libpm_cow.so).
+            let large = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(src.join("large.bin"))
+                .unwrap();
+            large.set_len(USERNS_LOWER_MAX_FILE_BYTES + 1).unwrap();
+
+            stage_userns_lower_layer(&src, &dst).unwrap();
             assert!(dst.join("a/b/c/d/e").is_dir());
             assert_eq!(
                 fs::metadata(dst.join("a/b/c/d/e"))
@@ -1488,11 +1572,29 @@ mod linux {
                     & 0o777,
                 0o755
             );
-            assert!(!dst.join("a/b/c/d/e/asset.bin").exists());
-            assert!(dst.join("a/b/c/d/e/asset_link").symlink_metadata().is_err());
+            assert_eq!(
+                fs::read(dst.join("a/b/c/d/e/config.ini")).unwrap(),
+                b"setting=1\n"
+            );
+            assert!(!dst.join("large.bin").exists());
+            assert!(dst
+                .join("a/b/c/d/e/config_link")
+                .symlink_metadata()
+                .is_err());
+
+            // Page-aligned budget accounts for page + metadata overhead per tiny file.
+            assert_eq!(staged_alloc_bytes(0, 4096), 4096);
+            assert_eq!(staged_alloc_bytes(1, 4096), 8192);
+            assert_eq!(staged_alloc_bytes(4097, 4096), 12288);
+            assert!(12_000 * staged_alloc_bytes(1, 4096) > USERNS_LOWER_MAX_ALLOC_BYTES);
+
+            // Atomic stage copy cleans up incomplete destinations on error (never shadowing assets).
+            let blocked_dst = dst.join("a/b/c/d/e/blocked_copy");
+            assert!(stage_copy_file(&src.join("nonexistent_src"), &blocked_dst, 0o644).is_err());
+            assert!(!blocked_dst.exists());
 
             // Missing source directory must propagate an explicit error.
-            let missing_err = stage_userns_lower_dirs(&root.join("missing"), &dst);
+            let missing_err = stage_userns_lower_layer(&root.join("missing"), &dst);
             assert!(missing_err.is_err());
 
             fs::set_permissions(&deep, fs::Permissions::from_mode(0o755)).unwrap();
