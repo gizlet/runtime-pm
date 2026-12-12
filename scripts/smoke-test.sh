@@ -1108,4 +1108,7 @@ if pgrep -f "hang.sh" >/dev/null 2>&1; then
     fail "unpriv hang.sh survived after pm exited"
 fi
 
+step "Smoke test GIZLET_UINPUT_SOCK forwarding + gptokeyb2 under UID 20001 + NoNewPrivs=1"
+"$project/scripts/uinput-sock-test.sh" "$pkg/bin/pm" "$pkg/runtime.sqfs" "$rt1"
+
 echo "smoke-test.sh: all checks passed"

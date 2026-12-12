@@ -211,6 +211,12 @@ pub fn build_container_env(
     if let Some(broker) = &cfg.env.broker {
         env.insert("GIZLET_BROKER".into(), broker.display().to_string());
     }
+    if let Some(uinput_sock) = &cfg.env.uinput_sock {
+        env.insert(
+            "GIZLET_UINPUT_SOCK".into(),
+            uinput_sock.display().to_string(),
+        );
+    }
     if let Some(drv) = &cfg.env.sdl_videodriver {
         env.insert("SDL_VIDEODRIVER".into(), drv.clone());
     }
@@ -222,6 +228,90 @@ pub fn build_container_env(
             .unwrap_or_else(|| "alsa".into()),
     );
     env
+}
+
+/// Planned bind mount of a host Unix socket at the matching path inside the container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SocketBindMount {
+    pub host_path: PathBuf,
+    pub container_target: PathBuf,
+}
+
+/// Validates a host Unix socket path and computes its container staging target.
+pub fn plan_socket_bind_mount(
+    host_path: &Path,
+    staging_root: &Path,
+) -> Result<SocketBindMount, String> {
+    use std::path::Component;
+
+    let raw = host_path
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 socket path: {}", host_path.display()))?;
+    if !raw.starts_with('/') || raw == "/" {
+        return Err(format!(
+            "socket path must be an absolute non-root path: {}",
+            host_path.display()
+        ));
+    }
+    for seg in raw[1..].split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\0') {
+            return Err(format!(
+                "socket path contains unsafe segment: {}",
+                host_path.display()
+            ));
+        }
+    }
+    let mut components = host_path.components();
+    if components.next() != Some(Component::RootDir) {
+        return Err(format!(
+            "socket path must be absolute: {}",
+            host_path.display()
+        ));
+    }
+    let mut rel = PathBuf::new();
+    for comp in components {
+        match comp {
+            Component::Normal(seg) => rel.push(seg),
+            Component::CurDir
+            | Component::ParentDir
+            | Component::RootDir
+            | Component::Prefix(_) => {
+                return Err(format!(
+                    "socket path contains unsafe component: {}",
+                    host_path.display()
+                ));
+            }
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        return Err("socket path must not be '/'".into());
+    }
+    Ok(SocketBindMount {
+        host_path: host_path.to_path_buf(),
+        container_target: staging_root.join(rel),
+    })
+}
+
+/// Builds the deduplicated bind-mount plan for host Unix sockets forwarded into the container
+/// (`GIZLET_BROKER` and `GIZLET_UINPUT_SOCK`).
+pub fn plan_host_socket_binds(
+    cfg: &RunConfig,
+    staging_root: &Path,
+) -> Result<Vec<SocketBindMount>, String> {
+    let mut mounts: Vec<SocketBindMount> = Vec::new();
+    for path in [cfg.env.broker.as_deref(), cfg.env.uinput_sock.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let plan = plan_socket_bind_mount(path, staging_root)?;
+        if !mounts
+            .iter()
+            .any(|m| m.container_target == plan.container_target)
+        {
+            mounts.push(plan);
+        }
+    }
+    Ok(mounts)
 }
 
 /// Unescapes mountinfo octal sequences (`\040`, `\011`, `\012`, `\134`).
@@ -347,6 +437,10 @@ mod tests {
             "GIZLET_BROKER".into(),
             "/run/gizlet/broker/0123456789abcdef.sock".into(),
         );
+        map.insert(
+            "GIZLET_UINPUT_SOCK".into(),
+            "/run/gizlet/uinput/0123456789abcdef.sock".into(),
+        );
         let env_cfg = env_config_from_map(&map).unwrap();
         let Command::Run(cfg) = parse_args(
             &[
@@ -381,6 +475,10 @@ mod tests {
         assert_eq!(
             env.get("GIZLET_BROKER").unwrap(),
             "/run/gizlet/broker/0123456789abcdef.sock"
+        );
+        assert_eq!(
+            env.get("GIZLET_UINPUT_SOCK").unwrap(),
+            "/run/gizlet/uinput/0123456789abcdef.sock"
         );
         assert!(!env.contains_key("LD_PRELOAD"));
         assert!(env
@@ -448,5 +546,59 @@ mod tests {
         );
         assert_eq!(found[2].0, PathBuf::from("/tmp/root/other dir"));
         assert!(found[2].1.ro);
+    }
+
+    #[test]
+    fn host_socket_bind_plan_covers_broker_and_uinput_sock_and_rejects_unsafe_paths() {
+        let mut map = HashMap::new();
+        map.insert(
+            "GIZLET_BROKER".into(),
+            "/run/gizlet/broker/app.sock".into(),
+        );
+        map.insert(
+            "GIZLET_UINPUT_SOCK".into(),
+            "/run/gizlet/uinput/app.sock".into(),
+        );
+        let env_cfg = env_config_from_map(&map).unwrap();
+        let Command::Run(cfg) = parse_args(
+            &[
+                "run".into(),
+                "--dir=/data/apps/test".into(),
+                "--entry=run.sh".into(),
+                "--save=/data/saves/test".into(),
+            ],
+            env_cfg,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+
+        let staging = Path::new("/tmp/pm-session.42/root");
+        let plan = plan_host_socket_binds(&cfg, staging).unwrap();
+        assert_eq!(
+            plan,
+            vec![
+                SocketBindMount {
+                    host_path: PathBuf::from("/run/gizlet/broker/app.sock"),
+                    container_target: PathBuf::from("/tmp/pm-session.42/root/run/gizlet/broker/app.sock"),
+                },
+                SocketBindMount {
+                    host_path: PathBuf::from("/run/gizlet/uinput/app.sock"),
+                    container_target: PathBuf::from("/tmp/pm-session.42/root/run/gizlet/uinput/app.sock"),
+                },
+            ]
+        );
+
+        // Deduplicates if both env vars reference the same socket path.
+        let mut dup_cfg = (*cfg).clone();
+        dup_cfg.env.uinput_sock = dup_cfg.env.broker.clone();
+        let dedup_plan = plan_host_socket_binds(&dup_cfg, staging).unwrap();
+        assert_eq!(dedup_plan.len(), 1);
+
+        // Rejects relative, root, and traversal paths.
+        assert!(plan_socket_bind_mount(Path::new("relative.sock"), staging).is_err());
+        assert!(plan_socket_bind_mount(Path::new("/"), staging).is_err());
+        assert!(plan_socket_bind_mount(Path::new("/run/../etc/passwd"), staging).is_err());
+        assert!(plan_socket_bind_mount(Path::new("/run/./uinput.sock"), staging).is_err());
     }
 }

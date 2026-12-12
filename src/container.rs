@@ -16,8 +16,9 @@ mod linux {
     use crate::cli::{derive_port_aliases, is_safe_segment, RunConfig};
     use crate::runtime::{
         build_container_env, build_overlay_options, collect_mount_subtree, container_entry,
-        container_gamedir, format_id_map, is_image_mount_name, is_initial_uid_map, VfsMountFlags,
-        CONTAINER_COW_PRELOAD, CONTAINER_PM_LIBS_DIR, CONTAINER_RUNTIMES_DIR, CONTAINER_RUNTIME_1,
+        container_gamedir, format_id_map, is_image_mount_name, is_initial_uid_map,
+        plan_host_socket_binds, plan_socket_bind_mount, VfsMountFlags, CONTAINER_COW_PRELOAD,
+        CONTAINER_PM_LIBS_DIR, CONTAINER_RUNTIMES_DIR, CONTAINER_RUNTIME_1,
     };
     use std::ffi::CString;
     use std::fs::{self, File};
@@ -461,22 +462,47 @@ mod linux {
         path.is_absolute() && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
     }
 
-    fn bind_broker_socket(broker_path: Option<&Path>, staging_root: &Path) -> Result<(), String> {
-        let Some(path) = broker_path else {
-            return Ok(());
+    fn resolve_host_unix_socket(path: &Path) -> Option<PathBuf> {
+        if !path.is_absolute() {
+            return None;
+        }
+        let resolved = if is_unix_socket(path) {
+            fs::canonicalize(path)
+                .ok()
+                .filter(|p| is_unix_socket(p))
+                .unwrap_or_else(|| path.to_path_buf())
+        } else {
+            let canon = fs::canonicalize(path).ok()?;
+            if is_unix_socket(&canon) {
+                canon
+            } else {
+                return None;
+            }
         };
-        if !is_unix_socket(path) {
-            return Ok(());
+        if plan_socket_bind_mount(&resolved, Path::new("/")).is_ok() {
+            Some(resolved)
+        } else {
+            None
         }
-        let rel = path
-            .strip_prefix("/")
-            .map_err(|e| format!("broker path {}: {e}", path.display()))?;
-        let target = staging_root.join(rel);
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+
+    fn bind_host_sockets(cfg: &RunConfig, staging_root: &Path) -> Result<(), String> {
+        for plan in plan_host_socket_binds(cfg, staging_root)? {
+            if !is_unix_socket(&plan.host_path) || is_unix_socket(&plan.container_target) {
+                continue;
+            }
+            if let Some(parent) = plan.container_target.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&plan.container_target)
+                .map_err(|e| format!("create {}: {e}", plan.container_target.display()))?;
+            mount_bind_path(&plan.host_path, &plan.container_target, false)?;
         }
-        File::create(&target).map_err(|e| format!("create {}: {e}", target.display()))?;
-        mount_bind_path(path, &target, false)
+        Ok(())
     }
 
     fn populate_runtime_1_symlinks(
@@ -1065,7 +1091,7 @@ mod linux {
                 .map_err(|e| format!("mkdir {}: {e}", run_bin_dir.display()))?;
             let _ = std::os::unix::fs::symlink("/usr/bin/gizlet", run_bin_dir.join("gizlet"));
         }
-        bind_broker_socket(cfg.env.broker.as_deref(), staging_root)?;
+        bind_host_sockets(cfg, staging_root)?;
         bind_optional_dir(
             Path::new("/usr/lib/gizlet"),
             &staging_root.join("usr/lib/gizlet"),
@@ -1397,9 +1423,13 @@ mod linux {
         resolved_cfg.env.broker = cfg
             .env
             .broker
-            .as_ref()
-            .filter(|p| is_unix_socket(p))
-            .cloned();
+            .as_deref()
+            .and_then(resolve_host_unix_socket);
+        resolved_cfg.env.uinput_sock = cfg
+            .env
+            .uinput_sock
+            .as_deref()
+            .and_then(resolve_host_unix_socket);
 
         let host_gizlet = find_host_gizlet();
         let host_input_sh = resolve_host_gizlet_input(host_gizlet.as_deref());
@@ -1515,11 +1545,19 @@ mod linux {
             let sock_path = dir.join("broker.sock");
             let _listener = UnixListener::bind(&sock_path).unwrap();
             assert!(is_unix_socket(&sock_path));
+            let resolved_sock = resolve_host_unix_socket(&sock_path).unwrap();
+            assert!(is_unix_socket(&resolved_sock));
+
+            let link_path = dir.join("uinput-link.sock");
+            std::os::unix::fs::symlink(&sock_path, &link_path).unwrap();
+            assert_eq!(resolve_host_unix_socket(&link_path).unwrap(), resolved_sock);
 
             let reg_path = dir.join("regular.txt");
             fs::write(&reg_path, b"hi").unwrap();
             assert!(!is_unix_socket(&reg_path));
+            assert_eq!(resolve_host_unix_socket(&reg_path), None);
             assert!(!is_unix_socket(Path::new("relative.sock")));
+            assert_eq!(resolve_host_unix_socket(Path::new("relative.sock")), None);
 
             let _ = fs::remove_dir_all(&dir);
         }

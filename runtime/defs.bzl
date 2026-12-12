@@ -112,6 +112,7 @@ def _pm_gptokeyb2_impl(ctx):
         inputs = {
             ctx.file._script: "gptokeyb2.sh",
             ctx.file.source: "source.tar.gz",
+            ctx.file.patch: "gptokeyb2-uinput-sock.patch",
         },
         outputs = [out, license_out],
         command = ["/bin/sh", "/in/gptokeyb2.sh", out.basename, license_out.basename],
@@ -133,6 +134,7 @@ pm_gptokeyb2 = rule(
         "license_out": attr.output(mandatory = True),
         "root": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
         "source": attr.label(mandatory = True, allow_single_file = True),
+        "patch": attr.label(mandatory = True, allow_single_file = True),
         "_script": attr.label(default = ":gptokeyb2.sh", allow_single_file = True),
     },
 )
@@ -280,4 +282,89 @@ pm_rt1_fixture = rule(
         "debs": attr.label(mandatory = True, allow_files = [".deb"]),
         "_script": attr.label(default = ":rt1.sh", allow_single_file = True),
     },
+)
+
+def _quote(value):
+    return "'" + value.replace("'", "'\\''") + "'"
+
+def _guest_path(short_path):
+    return "/in/" + ("external/" + short_path[3:] if short_path.startswith("../") else short_path)
+
+def _pm_vm_test_impl(ctx):
+    files = [ctx.file.src] + ctx.files.data
+    paths = {f.short_path: _guest_path(f.short_path) for f in files}
+    targets = [ctx.attr.src] + ctx.attr.data
+    args = []
+    for arg in ctx.attr.guest_args:
+        expanded = ctx.expand_location(arg, targets)
+        args.append(paths.get(expanded, expanded))
+    cmd_line = " ".join([_quote(a) for a in ["/bin/sh", paths[ctx.file.src.short_path]] + args])
+    run_script = "\n".join([
+        "set -u",
+        "export PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+        "export LC_ALL=C",
+        "export TZ=UTC",
+        "export TEST_TMPDIR=/tmp",
+        'if { [ "${KRUN_BACKEND:-}" = namespace ] || { /bin/mount -t tmpfs -o mode=1777,size=85% tmpfs /tmp && /bin/mount -t virtiofs out /out; }; } && cd /tmp; then',
+        "    " + cmd_line,
+        "    status=$?",
+        "else",
+        "    status=125",
+        "fi",
+        "echo $status > /in/.krun-status",
+        "exit $status",
+        "",
+    ])
+    run = ctx.actions.declare_file(ctx.label.name + ".krun-run")
+    ctx.actions.write(run, run_script)
+    manifest = ctx.actions.declare_file(ctx.label.name + ".krun-inputs")
+    entries = [(run, ".krun-run")] + [(f, paths[f.short_path][len("/in/"):]) for f in files]
+    ctx.actions.write(manifest, "".join(["%s\t%s\n" % (f.short_path, dest) for f, dest in entries]))
+    entry_cmd = [
+        "/bin/sh",
+        "-c",
+        "{ [ -e /in/.krun-run ] || /bin/mount -t virtiofs in /in; } && exec /bin/sh /in/.krun-run",
+    ]
+    launcher = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.write(
+        launcher,
+        "\n".join([
+            "#!/bin/sh",
+            "exec " + " ".join([_quote(arg) for arg in [
+                ctx.executable._krun_vm.short_path,
+                "--krunfw",
+                ctx.file._krunfw.short_path,
+                "--root-disk",
+                ctx.file.root.short_path,
+                "--cpus",
+                str(ctx.attr.cpus),
+                "--mem",
+                str(ctx.attr.mem),
+                "--inputs",
+                manifest.short_path,
+            ]]) + ' --outputs "$TEST_TMPDIR" -- ' + " ".join([_quote(arg) for arg in entry_cmd]),
+            "",
+        ]),
+        is_executable = True,
+    )
+    runfiles = ctx.runfiles(files = files + [run, manifest, ctx.file.root, ctx.file._krunfw]).merge(
+        ctx.attr._krun_vm[DefaultInfo].default_runfiles,
+    )
+    return [
+        DefaultInfo(executable = launcher, runfiles = runfiles),
+        testing.ExecutionInfo({"no-remote": "1", "no-sandbox": "1"}),
+    ]
+
+pm_vm_test = rule(
+    implementation = _pm_vm_test_impl,
+    attrs = KRUN_ATTRS | {
+        "src": attr.label(mandatory = True, allow_single_file = [".sh"]),
+        "guest_args": attr.string_list(),
+        "data": attr.label_list(allow_files = True),
+        "root": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "cpus": attr.int(default = 4),
+        "mem": attr.int(default = 4096),
+    },
+    test = True,
+    doc = "Runs a shell test inside the build VM (libkrun on macOS, Linux namespaces on ARM64 Linux).",
 )
