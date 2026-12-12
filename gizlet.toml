@@ -1,6 +1,6 @@
 id = "io.gizlet.runtime-pm"
 name = "PortMaster Runtime"
-version = "0.1.0"
+version = "0.1.1"
 kind = "runtime"
 description = "Shared PortMaster runtime layer for Gizlet OS: pm container runner, $controlfolder compatibility suite, gptokeyb2, and gl4es."
 color = "#2E3B4E"
