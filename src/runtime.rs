@@ -15,10 +15,24 @@ pub const CONTAINER_HOME_DIR: &str = "/home/pm";
 /// Host VFS mount attributes parsed from `/proc/self/mountinfo`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VfsMountFlags {
+    pub ro: bool,
     pub nosuid: bool,
     pub nodev: bool,
     pub noexec: bool,
+    pub noatime: bool,
+    pub nodiratime: bool,
+    pub relatime: bool,
     pub nosymfollow: bool,
+}
+
+/// Returns true when `/proc/self/uid_map` describes the initial user namespace.
+pub fn is_initial_uid_map(map: &str) -> bool {
+    map.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"]
+}
+
+/// Formats a single-ID user/group namespace map entry mapping container ID 0 to `host_id`.
+pub fn format_id_map(host_id: u32) -> String {
+    format!("0 {host_id} 1\n")
 }
 
 /// Escapes a path for Linux `overlay` mount options (`\`, `,`, `:`).
@@ -36,14 +50,30 @@ pub fn escape_overlay_opt(path: &Path) -> Result<String, String> {
     Ok(out)
 }
 
-/// Builds the OverlayFS mount option string `lowerdir=...,upperdir=...,workdir=...`.
-pub fn build_overlay_options(lower: &Path, upper: &Path, work: &Path) -> Result<String, String> {
-    Ok(format!(
+/// Builds the OverlayFS mount option string `lowerdir=...,upperdir=...,workdir=...[,userxattr]`.
+pub fn build_overlay_options(
+    lowers: &[&Path],
+    upper: &Path,
+    work: &Path,
+    userxattr: bool,
+) -> Result<String, String> {
+    if lowers.is_empty() {
+        return Err("overlay mount requires at least one lowerdir".into());
+    }
+    let mut escaped_lowers = Vec::with_capacity(lowers.len());
+    for lower in lowers {
+        escaped_lowers.push(escape_overlay_opt(lower)?);
+    }
+    let mut opts = format!(
         "lowerdir={},upperdir={},workdir={}",
-        escape_overlay_opt(lower)?,
+        escaped_lowers.join(":"),
         escape_overlay_opt(upper)?,
         escape_overlay_opt(work)?
-    ))
+    );
+    if userxattr {
+        opts.push_str(",userxattr");
+    }
+    Ok(opts)
 }
 
 /// Returns true when a runtime `mount_name` represents a SquashFS image that scripts check with `[ -f ]`.
@@ -173,6 +203,9 @@ pub fn build_container_env(
     if let Some(swap_ab) = &cfg.env.swap_ab {
         env.insert("GIZLET_SWAP_AB".into(), swap_ab.clone());
     }
+    if let Some(broker) = &cfg.env.broker {
+        env.insert("GIZLET_BROKER".into(), broker.display().to_string());
+    }
     if let Some(drv) = &cfg.env.sdl_videodriver {
         env.insert("SDL_VIDEODRIVER".into(), drv.clone());
     }
@@ -242,9 +275,13 @@ pub fn collect_mount_subtree(mountinfo: &str, root: &Path) -> Vec<(PathBuf, VfsM
         let mut flags = VfsMountFlags::default();
         for opt in opts_raw.split(',') {
             match opt {
+                "ro" => flags.ro = true,
                 "nosuid" => flags.nosuid = true,
                 "nodev" => flags.nodev = true,
                 "noexec" => flags.noexec = true,
+                "noatime" => flags.noatime = true,
+                "nodiratime" => flags.nodiratime = true,
+                "relatime" => flags.relatime = true,
                 "nosymfollow" => flags.nosymfollow = true,
                 _ => {}
             }
@@ -262,16 +299,29 @@ mod tests {
 
     #[test]
     fn overlay_option_escaping_handles_colons_commas_and_backslashes() {
-        let opts = build_overlay_options(
-            Path::new("/tmp/a:b,c\\d"),
-            Path::new("/save/upper"),
-            Path::new("/save/work"),
-        )
-        .unwrap();
+        let lower = Path::new("/tmp/a:b,c\\d");
+        let lower2 = Path::new("/data/port");
+        let upper = Path::new("/save/upper");
+        let work = Path::new("/save/work");
+        let opts = build_overlay_options(&[lower], upper, work, false).unwrap();
         assert_eq!(
             opts,
             "lowerdir=/tmp/a\\:b\\,c\\\\d,upperdir=/save/upper,workdir=/save/work"
         );
+        let userns_opts = build_overlay_options(&[lower, lower2], upper, work, true).unwrap();
+        assert_eq!(
+            userns_opts,
+            "lowerdir=/tmp/a\\:b\\,c\\\\d:/data/port,upperdir=/save/upper,workdir=/save/work,userxattr"
+        );
+        assert!(build_overlay_options(&[], upper, work, false).is_err());
+    }
+
+    #[test]
+    fn uid_map_helpers_format_and_classify_maps() {
+        assert_eq!(format_id_map(20000), "0 20000 1\n");
+        assert!(is_initial_uid_map("         0          0 4294967295\n"));
+        assert!(!is_initial_uid_map("         0      20000          1\n"));
+        assert!(!is_initial_uid_map(""));
     }
 
     #[test]
@@ -288,6 +338,10 @@ mod tests {
         map.insert("GIZLET_APP_DIR".into(), "/data/apps/io.pm.celeste".into());
         map.insert("GIZLET_LANG".into(), "zh-CN".into());
         map.insert("GIZLET_SWAP_AB".into(), "1".into());
+        map.insert(
+            "GIZLET_BROKER".into(),
+            "/run/gizlet/broker/0123456789abcdef.sock".into(),
+        );
         let env_cfg = env_config_from_map(&map).unwrap();
         let Command::Run(cfg) = parse_args(
             &[
@@ -319,6 +373,10 @@ mod tests {
             "/run/pm/gizlet-input-config.json"
         );
         assert_eq!(env.get("GIZLET_SWAP_AB").unwrap(), "1");
+        assert_eq!(
+            env.get("GIZLET_BROKER").unwrap(),
+            "/run/gizlet/broker/0123456789abcdef.sock"
+        );
         assert!(env
             .get("LD_LIBRARY_PATH")
             .unwrap()
@@ -352,9 +410,13 @@ mod tests {
             (
                 PathBuf::from("/tmp/root/sys"),
                 VfsMountFlags {
+                    ro: false,
                     nosuid: true,
                     nodev: true,
                     noexec: true,
+                    noatime: false,
+                    nodiratime: false,
+                    relatime: true,
                     nosymfollow: false,
                 }
             )
@@ -364,13 +426,18 @@ mod tests {
             (
                 PathBuf::from("/tmp/root/sys/fs/cgroup"),
                 VfsMountFlags {
+                    ro: false,
                     nosuid: true,
                     nodev: true,
                     noexec: true,
+                    noatime: false,
+                    nodiratime: false,
+                    relatime: false,
                     nosymfollow: true,
                 }
             )
         );
         assert_eq!(found[2].0, PathBuf::from("/tmp/root/other dir"));
+        assert!(found[2].1.ro);
     }
 }

@@ -9,7 +9,7 @@ This repository is part of the Gizlet Schema 3 `kind = "runtime"` architecture.
 4. **Unified Runner CLI** (for runnable runners):
    `<entry> run --dir=<app_or_payload_dir> --entry=<manifest.entry> --save=<save_dir> [-- <manifest.args...>]`
    Reads `GIZLET_APP_ID`, `GIZLET_APP_DIR`, `GIZLET_SAVE_DIR`, `GIZLET_RUNTIME_1`, `GIZLET_RUNNER_ROOT`, `GIZLET_PAYLOAD_ROOT`, `GIZLET_RUNTIMES_JSON`.
-5. **Phase 1 execution model**: Uses the current Gizlet OS root mount model (compatible with future Phase 2 `no-root` unprivileged namespaces). Never leave background processes or `/dev/uinput` virtual devices behind on exit.
+5. **Unprivileged & root execution model**: Supports both Gizlet OS unprivileged execution (`UID >= 20000`, `NoNewPrivs=1`, `CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS`, `userxattr` OverlayFS, `GIZLET_BROKER` forwarding) and root standalone testing. Never leave background processes or `/dev/uinput` virtual devices behind on exit, and never weaken `/dev/uinput` `0600 root:root` permissions.
 6. **Compliance**: Ship `NOTICE.md` and `-source.tar` in `dist/sources/` for all GPL/LGPL and Debian components included in the package.
 
 7. **Bazel + `gizlet_os` build system**: Like `gizlet/supertux`, this repository uses **Bazel** (`MODULE.bazel` depending on `gizlet_os`, `debian_rootfs`, and `krun_action`) so Apple Silicon macOS (`bazel build ...` via `libkrun`) and GitHub `ubuntu-24.04-arm` CI (via Linux namespaces) execute the exact same reproducible build. Do NOT use bare `mmdebstrap` outside Bazel.

@@ -16,19 +16,22 @@ mod linux {
     use crate::cli::{derive_port_aliases, is_safe_segment, RunConfig};
     use crate::runtime::{
         build_container_env, build_overlay_options, collect_mount_subtree, container_entry,
-        container_gamedir, is_image_mount_name, VfsMountFlags, CONTAINER_PM_LIBS_DIR,
-        CONTAINER_RUNTIMES_DIR, CONTAINER_RUNTIME_1,
+        container_gamedir, format_id_map, is_image_mount_name, is_initial_uid_map, VfsMountFlags,
+        CONTAINER_PM_LIBS_DIR, CONTAINER_RUNTIMES_DIR, CONTAINER_RUNTIME_1,
     };
     use std::ffi::CString;
     use std::fs::{self, File};
-    use std::io;
+    use std::io::{self, Write};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command as ProcessCommand;
     use std::time::{Duration, Instant};
 
     const MS_NOSYMFOLLOW_FLAG: libc::c_ulong = 256;
+    const USERNS_LOWER_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    const USERNS_LOWER_MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+    const USERNS_LOWER_MAX_FILES: usize = 16_384;
 
     struct SignalMonitor {
         sfd: libc::c_int,
@@ -115,13 +118,48 @@ mod linux {
         CString::new(s.as_bytes()).map_err(|_| format!("string contains interior NUL byte: {s:?}"))
     }
 
-    fn mount_call(
+    enum MountError {
+        Os { op: String, err: io::Error },
+        Other(String),
+    }
+
+    impl MountError {
+        fn is_permission(&self) -> bool {
+            matches!(
+                self,
+                Self::Os { err, .. }
+                    if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES))
+            )
+        }
+
+        fn is_missing(&self) -> bool {
+            matches!(
+                self,
+                Self::Os { err, .. } if err.raw_os_error() == Some(libc::ENOENT)
+            )
+        }
+
+        fn into_string(self) -> String {
+            match self {
+                Self::Os { op, err } => format!("{op}: {err}"),
+                Self::Other(msg) => msg,
+            }
+        }
+    }
+
+    impl From<String> for MountError {
+        fn from(msg: String) -> Self {
+            Self::Other(msg)
+        }
+    }
+
+    fn mount_call_io(
         source: Option<&str>,
         target: &Path,
         fstype: Option<&str>,
         flags: libc::c_ulong,
         data: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), MountError> {
         let src_c = source.map(cstr_str).transpose()?;
         let tgt_c = cstr_path(target)?;
         let fs_c = fstype.map(cstr_str).transpose()?;
@@ -138,17 +176,29 @@ mod linux {
             )
         };
         if rc != 0 {
-            return Err(format!(
-                "mount({:?} -> {}): {}",
-                source.unwrap_or("none"),
-                target.display(),
-                io::Error::last_os_error()
-            ));
+            return Err(MountError::Os {
+                op: format!(
+                    "mount({:?} -> {})",
+                    source.unwrap_or("none"),
+                    target.display()
+                ),
+                err: io::Error::last_os_error(),
+            });
         }
         Ok(())
     }
 
-    fn mount_bind_path(source: &Path, target: &Path, recursive: bool) -> Result<(), String> {
+    fn mount_call(
+        source: Option<&str>,
+        target: &Path,
+        fstype: Option<&str>,
+        flags: libc::c_ulong,
+        data: Option<&str>,
+    ) -> Result<(), String> {
+        mount_call_io(source, target, fstype, flags, data).map_err(MountError::into_string)
+    }
+
+    fn mount_bind_path_io(source: &Path, target: &Path, recursive: bool) -> Result<(), MountError> {
         let src_c = cstr_path(source)?;
         let tgt_c = cstr_path(target)?;
         let mut flags = libc::MS_BIND;
@@ -165,14 +215,16 @@ mod linux {
             )
         };
         if rc != 0 {
-            return Err(format!(
-                "bind mount {} -> {}: {}",
-                source.display(),
-                target.display(),
-                io::Error::last_os_error()
-            ));
+            return Err(MountError::Os {
+                op: format!("bind mount {} -> {}", source.display(), target.display()),
+                err: io::Error::last_os_error(),
+            });
         }
         Ok(())
+    }
+
+    fn mount_bind_path(source: &Path, target: &Path, recursive: bool) -> Result<(), String> {
+        mount_bind_path_io(source, target, recursive).map_err(MountError::into_string)
     }
 
     fn vfs_flags_to_libc(f: VfsMountFlags) -> libc::c_ulong {
@@ -186,48 +238,77 @@ mod linux {
         if f.noexec {
             out |= libc::MS_NOEXEC;
         }
+        if f.noatime {
+            out |= libc::MS_NOATIME;
+        }
+        if f.nodiratime {
+            out |= libc::MS_NODIRATIME;
+        }
+        if f.relatime {
+            out |= libc::MS_RELATIME;
+        }
         if f.nosymfollow {
             out |= MS_NOSYMFOLLOW_FLAG;
+        }
+        if !f.noatime && !f.relatime {
+            out |= libc::MS_STRICTATIME;
         }
         out
     }
 
-    fn remount_ro(target: &Path, extra_flags: libc::c_ulong) -> Result<(), String> {
+    fn remount_ro(
+        target: &Path,
+        extra_flags: libc::c_ulong,
+        in_userns: bool,
+        allow_target_eperm: bool,
+    ) -> Result<(), String> {
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")
             .map_err(|e| format!("read /proc/self/mountinfo: {e}"))?;
         let entries = collect_mount_subtree(&mountinfo, target);
         if entries.is_empty() {
-            return mount_call(
+            return match mount_call_io(
                 None,
                 target,
                 None,
                 libc::MS_REMOUNT | libc::MS_BIND | libc::MS_RDONLY | extra_flags,
                 None,
-            );
+            ) {
+                Ok(()) => Ok(()),
+                Err(err) if in_userns && allow_target_eperm && err.is_permission() => Ok(()),
+                Err(err) => Err(err.into_string()),
+            };
         }
         let mut seen = std::collections::BTreeMap::new();
         for (path, flags) in entries {
             seen.insert(path, flags);
         }
-        for (path, flags) in seen {
-            mount_call(
-                None,
-                &path,
-                None,
-                libc::MS_REMOUNT
-                    | libc::MS_BIND
-                    | libc::MS_RDONLY
-                    | extra_flags
-                    | vfs_flags_to_libc(flags),
-                None,
-            )?;
+        for (path, flags) in seen.into_iter().rev() {
+            let desired = libc::MS_REMOUNT
+                | libc::MS_BIND
+                | libc::MS_RDONLY
+                | extra_flags
+                | vfs_flags_to_libc(flags);
+            if let Err(err) = mount_call_io(None, &path, None, desired, None) {
+                if in_userns
+                    && err.is_permission()
+                    && (flags.ro || path != target || allow_target_eperm)
+                {
+                    continue;
+                }
+                return Err(err.into_string());
+            }
         }
         Ok(())
     }
 
-    fn bind_ro(source: &Path, target: &Path, extra_flags: libc::c_ulong) -> Result<(), String> {
+    fn bind_ro(
+        source: &Path,
+        target: &Path,
+        extra_flags: libc::c_ulong,
+        in_userns: bool,
+    ) -> Result<(), String> {
         mount_bind_path(source, target, true)?;
-        remount_ro(target, extra_flags)
+        remount_ro(target, extra_flags, in_userns, false)
     }
 
     fn make_slave_rec(target: &Path) -> Result<(), String> {
@@ -249,6 +330,34 @@ mod linux {
             }
         }
         None
+    }
+
+    fn find_host_gizlet() -> Option<PathBuf> {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let p = dir.join("gizlet");
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+        find_host_executable("gizlet", &["/run/gizlet/bin/gizlet", "/usr/bin/gizlet"])
+    }
+
+    fn find_mounted_runner_root() -> Option<PathBuf> {
+        let exe = fs::read_link("/proc/self/exe").ok()?;
+        let bin_dir = exe.parent()?;
+        [
+            bin_dir.parent().map(Path::to_path_buf),
+            bin_dir
+                .parent()
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|cand| cand.join("opt/tools/PortMaster/control.txt").is_file())
+        .and_then(|cand| fs::canonicalize(cand).ok())
     }
 
     fn find_runner_squashfs() -> Option<PathBuf> {
@@ -312,30 +421,63 @@ mod linux {
         ro: bool,
         slave: bool,
         extra_ro_flags: libc::c_ulong,
+        in_userns: bool,
     ) -> Result<(), String> {
         if !host_path.is_dir() {
             return Ok(());
         }
         fs::create_dir_all(target).map_err(|e| format!("mkdir {}: {e}", target.display()))?;
-        mount_bind_path(host_path, target, true)?;
+        if let Err(err) = mount_bind_path_io(host_path, target, true) {
+            if in_userns && (err.is_permission() || err.is_missing()) {
+                return Ok(());
+            }
+            return Err(err.into_string());
+        }
         if slave {
             make_slave_rec(target)?;
         }
         if ro {
-            remount_ro(target, extra_ro_flags)?;
+            remount_ro(target, extra_ro_flags, in_userns, true)?;
         }
         Ok(())
     }
 
-    fn bind_optional_file(host_path: &Path, target: &Path, ro: bool) -> Result<(), String> {
+    fn bind_optional_file(
+        host_path: &Path,
+        target: &Path,
+        ro: bool,
+        in_userns: bool,
+    ) -> Result<(), String> {
         if !host_path.is_file() || !target.is_file() {
             return Ok(());
         }
         mount_bind_path(host_path, target, false)?;
         if ro {
-            remount_ro(target, libc::MS_NOSUID | libc::MS_NODEV)?;
+            remount_ro(target, libc::MS_NOSUID | libc::MS_NODEV, in_userns, false)?;
         }
         Ok(())
+    }
+
+    fn is_unix_socket(path: &Path) -> bool {
+        path.is_absolute() && fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+    }
+
+    fn bind_broker_socket(broker_path: Option<&Path>, staging_root: &Path) -> Result<(), String> {
+        let Some(path) = broker_path else {
+            return Ok(());
+        };
+        if !is_unix_socket(path) {
+            return Ok(());
+        }
+        let rel = path
+            .strip_prefix("/")
+            .map_err(|e| format!("broker path {}: {e}", path.display()))?;
+        let target = staging_root.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        File::create(&target).map_err(|e| format!("create {}: {e}", target.display()))?;
+        mount_bind_path(path, &target, false)
     }
 
     fn populate_runtime_1_symlinks(
@@ -367,7 +509,74 @@ mod linux {
         Ok(())
     }
 
-    fn setup_engine_runtimes(cfg: &RunConfig, staging_root: &Path) -> Result<(), String> {
+    /// Mirrors directories, symlinks, and small regular files from `src_root` into a
+    /// userns-owned `tmpfs` lower layer (`dst_root`), stacked above `src_root` in OverlayFS.
+    /// This lets unprivileged `CAP_DAC_OVERRIDE` trigger native OverlayFS copy-up into
+    /// `upperdir` on `root:root 0644` package files and subdirs without copying huge assets.
+    fn stage_userns_lower_layer(src_root: &Path, dst_root: &Path) -> Result<(), String> {
+        let mut dir_stack = vec![PathBuf::new()];
+        let mut small_files: Vec<(PathBuf, u64, u32)> = Vec::new();
+        let mut entries_seen: usize = 0;
+
+        while let Some(rel_dir) = dir_stack.pop() {
+            let src_dir = if rel_dir.as_os_str().is_empty() {
+                src_root.to_path_buf()
+            } else {
+                src_root.join(&rel_dir)
+            };
+            let Ok(read_dir) = fs::read_dir(&src_dir) else {
+                continue;
+            };
+            for entry in read_dir.flatten() {
+                if entries_seen >= USERNS_LOWER_MAX_FILES {
+                    break;
+                }
+                entries_seen += 1;
+                let rel_path = rel_dir.join(entry.file_name());
+                let src_path = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&src_path) else {
+                    continue;
+                };
+                let ft = meta.file_type();
+                let dst_path = dst_root.join(&rel_path);
+                if ft.is_dir() {
+                    fs::create_dir_all(&dst_path)
+                        .map_err(|e| format!("mkdir {}: {e}", dst_path.display()))?;
+                    let mode = (meta.permissions().mode() | 0o700) & 0o7777;
+                    let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode));
+                    dir_stack.push(rel_path);
+                } else if ft.is_symlink() {
+                    if let Ok(link_target) = fs::read_link(&src_path) {
+                        let _ = std::os::unix::fs::symlink(link_target, &dst_path);
+                    }
+                } else if ft.is_file() && meta.len() <= USERNS_LOWER_MAX_FILE_BYTES {
+                    small_files.push((rel_path, meta.len(), meta.permissions().mode()));
+                }
+            }
+        }
+
+        small_files.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let mut total_copied: u64 = 0;
+        for (rel_path, len, src_mode) in small_files {
+            if total_copied.saturating_add(len) > USERNS_LOWER_MAX_TOTAL_BYTES {
+                break;
+            }
+            let src_path = src_root.join(&rel_path);
+            let dst_path = dst_root.join(&rel_path);
+            if fs::copy(&src_path, &dst_path).is_ok() {
+                let mode = if src_mode & 0o111 != 0 { 0o755 } else { 0o644 };
+                let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode));
+                total_copied = total_copied.saturating_add(len);
+            }
+        }
+        Ok(())
+    }
+
+    fn setup_engine_runtimes(
+        cfg: &RunConfig,
+        staging_root: &Path,
+        in_userns: bool,
+    ) -> Result<(), String> {
         let runtimes_dir = staging_root.join(CONTAINER_RUNTIMES_DIR.trim_start_matches('/'));
         let pm_libs_dir = staging_root.join(CONTAINER_PM_LIBS_DIR.trim_start_matches('/'));
         fs::create_dir_all(&runtimes_dir)
@@ -386,7 +595,12 @@ mod linux {
             let rt_target = runtimes_dir.join(&rt.id);
             fs::create_dir_all(&rt_target)
                 .map_err(|e| format!("mkdir {}: {e}", rt_target.display()))?;
-            bind_ro(&rt.path, &rt_target, libc::MS_NOSUID | libc::MS_NODEV)?;
+            bind_ro(
+                &rt.path,
+                &rt_target,
+                libc::MS_NOSUID | libc::MS_NODEV,
+                in_userns,
+            )?;
 
             let container_rt_path = format!("{CONTAINER_RUNTIMES_DIR}/{}", rt.id);
             for alias in &rt.mount_names {
@@ -470,28 +684,42 @@ mod linux {
         pids
     }
 
-    fn reap_zombies() {
+    fn reap_zombies_and_check_empty() -> bool {
         loop {
             let mut status: libc::c_int = 0;
             let rc = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
-            if rc <= 0 {
-                break;
+            if rc > 0 {
+                continue;
             }
+            if rc == 0 {
+                return false;
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return err.raw_os_error() == Some(libc::ECHILD);
         }
     }
 
-    fn terminate_namespace_tree(payload_pid: libc::pid_t) {
+    fn terminate_namespace_tree(payload_pid: libc::pid_t, own_proc: bool) {
         if payload_pid > 1 {
             let _ = unsafe { libc::kill(-payload_pid, libc::SIGTERM) };
         }
-        for pid in list_namespace_pids() {
-            let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+        if own_proc {
+            for pid in list_namespace_pids() {
+                let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
         }
 
         let deadline = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < deadline {
-            reap_zombies();
-            if list_namespace_pids().is_empty() {
+            let no_children = reap_zombies_and_check_empty();
+            if own_proc {
+                if list_namespace_pids().is_empty() {
+                    return;
+                }
+            } else if no_children {
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -500,10 +728,12 @@ mod linux {
         if payload_pid > 1 {
             let _ = unsafe { libc::kill(-payload_pid, libc::SIGKILL) };
         }
-        for pid in list_namespace_pids() {
-            let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+        if own_proc {
+            for pid in list_namespace_pids() {
+                let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
         }
-        reap_zombies();
+        let _ = reap_zombies_and_check_empty();
     }
 
     fn wait_status_to_code(status: libc::c_int) -> i32 {
@@ -587,6 +817,43 @@ mod linux {
         host_input_sh: Option<&'a str>,
         parent_liveness_fd: libc::c_int,
         signals: &'a SignalMonitor,
+        in_userns: bool,
+    }
+
+    fn mount_proc(proc_target: &Path, in_userns: bool) -> Result<bool, String> {
+        fs::create_dir_all(proc_target)
+            .map_err(|e| format!("mkdir {}: {e}", proc_target.display()))?;
+        match mount_call_io(
+            Some("proc"),
+            proc_target,
+            Some("proc"),
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            None,
+        ) {
+            Ok(()) => Ok(true),
+            Err(err) if in_userns && err.is_permission() => {
+                mount_bind_path(Path::new("/proc"), proc_target, true)?;
+                Ok(false)
+            }
+            Err(err) => Err(err.into_string()),
+        }
+    }
+
+    fn mount_sys(sys_target: &Path, in_userns: bool) -> Result<(), String> {
+        fs::create_dir_all(sys_target)
+            .map_err(|e| format!("mkdir {}: {e}", sys_target.display()))?;
+        if in_userns {
+            mount_bind_path(Path::new("/sys"), sys_target, true)?;
+        } else if mount_bind_path_io(Path::new("/sys"), sys_target, false).is_err() {
+            mount_bind_path(Path::new("/sys"), sys_target, true)?;
+        }
+        let _ = remount_ro(
+            sys_target,
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            in_userns,
+            true,
+        );
+        Ok(())
     }
 
     fn run_pid1_supervisor(ctx: SupervisorCtx<'_>) -> Result<i32, String> {
@@ -597,6 +864,7 @@ mod linux {
         let host_gizlet = ctx.host_gizlet;
         let host_input_sh = ctx.host_input_sh;
         let signals = ctx.signals;
+        let in_userns = ctx.in_userns;
         let _liveness_guard = CloseGuard(ctx.parent_liveness_fd);
         if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) } != 0 {
             return Err(format!(
@@ -631,7 +899,12 @@ mod linux {
         make_slave_rec(Path::new("/"))?;
 
         if let Some(runner_root) = &cfg.env.runner_root {
-            bind_ro(runner_root, staging_root, libc::MS_NOSUID | libc::MS_NODEV)?;
+            bind_ro(
+                runner_root,
+                staging_root,
+                libc::MS_NOSUID | libc::MS_NODEV,
+                in_userns,
+            )?;
         } else if let Some(sqfs) = runner_sqfs {
             mount_squashfs_ro(sqfs, staging_root)?;
         } else {
@@ -658,43 +931,24 @@ mod linux {
             )?;
         }
 
-        let proc_target = staging_root.join("proc");
-        fs::create_dir_all(&proc_target)
-            .map_err(|e| format!("mkdir {}: {e}", proc_target.display()))?;
-        mount_call(
-            Some("proc"),
-            &proc_target,
-            Some("proc"),
-            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-            None,
+        let own_proc = mount_proc(&staging_root.join("proc"), in_userns)?;
+        mount_sys(&staging_root.join("sys"), in_userns)?;
+
+        bind_optional_dir(
+            Path::new("/dev"),
+            &staging_root.join("dev"),
+            false,
+            true,
+            0,
+            in_userns,
         )?;
-
-        // Bind /sys (non-recursive first so kernel submounts never fail remount_ro,
-        // falling back to rbind if needed) and /dev, /run/udev, /data/profiles, /media, /mnt.
-        let sys_target = staging_root.join("sys");
-        fs::create_dir_all(&sys_target)
-            .map_err(|e| format!("mkdir {}: {e}", sys_target.display()))?;
-        mount_bind_path(Path::new("/sys"), &sys_target, false)?;
-        let _ = mount_call(
-            None,
-            &sys_target,
-            None,
-            libc::MS_REMOUNT
-                | libc::MS_BIND
-                | libc::MS_RDONLY
-                | libc::MS_NOSUID
-                | libc::MS_NODEV
-                | libc::MS_NOEXEC,
-            None,
-        );
-
-        bind_optional_dir(Path::new("/dev"), &staging_root.join("dev"), false, true, 0)?;
         bind_optional_dir(
             Path::new("/run/udev"),
             &staging_root.join("run/udev"),
             true,
             true,
             libc::MS_NOSUID | libc::MS_NOEXEC,
+            in_userns,
         )?;
         bind_optional_dir(
             Path::new("/data/profiles"),
@@ -702,6 +956,7 @@ mod linux {
             false,
             true,
             0,
+            in_userns,
         )?;
         bind_optional_dir(
             Path::new("/media"),
@@ -709,6 +964,7 @@ mod linux {
             true,
             true,
             libc::MS_NOSUID | libc::MS_NODEV,
+            in_userns,
         )?;
         bind_optional_dir(
             Path::new("/mnt"),
@@ -716,18 +972,24 @@ mod linux {
             true,
             true,
             libc::MS_NOSUID | libc::MS_NODEV,
+            in_userns,
         )?;
 
         let rt1_target = staging_root.join(CONTAINER_RUNTIME_1.trim_start_matches('/'));
         fs::create_dir_all(&rt1_target)
             .map_err(|e| format!("mkdir {}: {e}", rt1_target.display()))?;
-        bind_ro(runtime_1, &rt1_target, libc::MS_NOSUID | libc::MS_NODEV)?;
+        bind_ro(
+            runtime_1,
+            &rt1_target,
+            libc::MS_NOSUID | libc::MS_NODEV,
+            in_userns,
+        )?;
 
         let ld_src = runtime_1.join("lib/ld-linux-aarch64.so.1");
         let ld_dst = staging_root.join("lib/ld-linux-aarch64.so.1");
         File::create(&ld_dst).map_err(|e| format!("create {}: {e}", ld_dst.display()))?;
         mount_bind_path(&ld_src, &ld_dst, false)?;
-        remount_ro(&ld_dst, libc::MS_NOSUID | libc::MS_NODEV)?;
+        remount_ro(&ld_dst, libc::MS_NOSUID | libc::MS_NODEV, in_userns, false)?;
 
         populate_runtime_1_symlinks(
             &runtime_1.join("lib"),
@@ -755,14 +1017,25 @@ mod linux {
         }
 
         if let Some(gizlet_path) = host_gizlet {
-            bind_optional_file(gizlet_path, &staging_root.join("usr/bin/gizlet"), true)?;
+            bind_optional_file(
+                gizlet_path,
+                &staging_root.join("usr/bin/gizlet"),
+                true,
+                in_userns,
+            )?;
+            let run_bin_dir = staging_root.join("run/gizlet/bin");
+            fs::create_dir_all(&run_bin_dir)
+                .map_err(|e| format!("mkdir {}: {e}", run_bin_dir.display()))?;
+            let _ = std::os::unix::fs::symlink("/usr/bin/gizlet", run_bin_dir.join("gizlet"));
         }
+        bind_broker_socket(cfg.env.broker.as_deref(), staging_root)?;
         bind_optional_dir(
             Path::new("/usr/lib/gizlet"),
             &staging_root.join("usr/lib/gizlet"),
             true,
             true,
             0,
+            in_userns,
         )?;
         bind_optional_dir(
             Path::new("/data/device/launcher-releases"),
@@ -770,6 +1043,7 @@ mod linux {
             true,
             true,
             0,
+            in_userns,
         )?;
         bind_optional_dir(
             Path::new("/run/gizlet-ota-launcher"),
@@ -777,6 +1051,7 @@ mod linux {
             true,
             true,
             0,
+            in_userns,
         )?;
         if Path::new("/run/gizlet-launcher-release").is_file() {
             let dst = staging_root.join("run/gizlet-launcher-release");
@@ -791,7 +1066,12 @@ mod linux {
                 let tmp_asound = run_pm_dir.join("asound.conf");
                 fs::write(&tmp_asound, bytes)
                     .map_err(|e| format!("write {}: {e}", tmp_asound.display()))?;
-                bind_optional_file(&tmp_asound, &staging_root.join("etc/asound.conf"), true)?;
+                bind_optional_file(
+                    &tmp_asound,
+                    &staging_root.join("etc/asound.conf"),
+                    true,
+                    in_userns,
+                )?;
             }
         }
         if Path::new("/etc/resolv.conf").is_file() && staging_root.join("etc/resolv.conf").is_file()
@@ -800,11 +1080,16 @@ mod linux {
                 let tmp_resolv = run_pm_dir.join("resolv.conf");
                 fs::write(&tmp_resolv, bytes)
                     .map_err(|e| format!("write {}: {e}", tmp_resolv.display()))?;
-                bind_optional_file(&tmp_resolv, &staging_root.join("etc/resolv.conf"), true)?;
+                bind_optional_file(
+                    &tmp_resolv,
+                    &staging_root.join("etc/resolv.conf"),
+                    true,
+                    in_userns,
+                )?;
             }
         }
 
-        setup_engine_runtimes(cfg, staging_root)?;
+        setup_engine_runtimes(cfg, staging_root, in_userns)?;
 
         let upper = cfg.save.join("upper");
         let work = cfg.save.join("work");
@@ -828,7 +1113,25 @@ mod linux {
         let gamedir_target = staging_root.join(gamedir_rel.trim_start_matches('/'));
         fs::create_dir_all(&gamedir_target)
             .map_err(|e| format!("mkdir {}: {e}", gamedir_target.display()))?;
-        let overlay_opts = build_overlay_options(&cfg.dir, &upper, &work)?;
+        let overlay_opts = if in_userns {
+            let session_dir = staging_root
+                .parent()
+                .ok_or_else(|| "staging_root lacks session parent".to_string())?;
+            let lower_rw = session_dir.join("lower-rw");
+            fs::create_dir_all(&lower_rw)
+                .map_err(|e| format!("mkdir {}: {e}", lower_rw.display()))?;
+            mount_call(
+                Some("tmpfs"),
+                &lower_rw,
+                Some("tmpfs"),
+                libc::MS_NOSUID | libc::MS_NODEV,
+                Some("mode=0755,size=64m"),
+            )?;
+            stage_userns_lower_layer(&cfg.dir, &lower_rw)?;
+            build_overlay_options(&[&lower_rw, &cfg.dir], &upper, &work, true)?
+        } else {
+            build_overlay_options(&[&cfg.dir], &upper, &work, false)?
+        };
         mount_call(
             Some("overlay"),
             &gamedir_target,
@@ -903,17 +1206,70 @@ mod linux {
                 }
                 if waited == payload_pid {
                     let code = wait_status_to_code(status);
-                    terminate_namespace_tree(payload_pid);
+                    terminate_namespace_tree(payload_pid, own_proc);
                     return Ok(code);
                 }
             }
             if let Some(sig) = signals.wait_event(-1)? {
                 if sig == libc::SIGTERM || sig == libc::SIGINT {
-                    terminate_namespace_tree(payload_pid);
+                    terminate_namespace_tree(payload_pid, own_proc);
                     return Ok(128 + sig);
                 }
             }
         }
+    }
+
+    fn is_writable_dir(dir: &Path) -> bool {
+        if !dir.is_dir() {
+            return false;
+        }
+        let Ok(c) = cstr_path(dir) else {
+            return false;
+        };
+        unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+    }
+
+    fn choose_staging_base(save_dir: &Path, port_dir: &Path) -> Result<PathBuf, String> {
+        let candidates = [
+            PathBuf::from("/run"),
+            std::env::temp_dir(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+        ];
+        for cand in candidates {
+            if !is_writable_dir(&cand) {
+                continue;
+            }
+            let Ok(canon) = fs::canonicalize(&cand) else {
+                continue;
+            };
+            if canon.starts_with(save_dir) || canon.starts_with(port_dir) {
+                continue;
+            }
+            return Ok(canon);
+        }
+        Err("cannot find writable staging directory outside save/port directories".into())
+    }
+
+    fn is_in_user_namespace() -> bool {
+        fs::read_to_string("/proc/self/uid_map").is_ok_and(|map| !is_initial_uid_map(&map))
+    }
+
+    fn write_proc_file(path: &str, content: &str, ignore_enoent: bool) -> Result<(), String> {
+        match fs::OpenOptions::new().write(true).open(path) {
+            Ok(mut file) => file
+                .write_all(content.as_bytes())
+                .map_err(|e| format!("write {path}: {e}")),
+            Err(e) if ignore_enoent && e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("open {path}: {e}")),
+        }
+    }
+
+    fn setup_userns_id_maps(orig_euid: u32, orig_egid: u32) -> Result<(), String> {
+        write_proc_file("/proc/self/setgroups", "deny", true)?;
+        write_proc_file("/proc/self/uid_map", &format_id_map(orig_euid), false)?;
+        write_proc_file("/proc/self/gid_map", &format_id_map(orig_egid), false)?;
+        Ok(())
     }
 
     fn remove_session_dir(session_dir: &Path) {
@@ -972,7 +1328,7 @@ mod linux {
             }
             Some(fs::canonicalize(rr).map_err(|e| format!("canonicalize {}: {e}", rr.display()))?)
         } else {
-            None
+            find_mounted_runner_root()
         };
         let runner_sqfs = if canon_runner_root.is_none() {
             Some(find_runner_squashfs().ok_or_else(|| {
@@ -992,31 +1348,53 @@ mod linux {
         }
 
         let mut resolved_cfg = cfg.clone();
-        resolved_cfg.dir = canon_dir;
-        resolved_cfg.save = canon_save;
+        resolved_cfg.dir = canon_dir.clone();
+        resolved_cfg.save = canon_save.clone();
         resolved_cfg.env.runtime_1 = canon_rt1.clone();
         resolved_cfg.env.runner_root = canon_runner_root;
         resolved_cfg.env.runtimes = resolved_runtimes;
+        resolved_cfg.env.broker = cfg
+            .env
+            .broker
+            .as_ref()
+            .filter(|p| is_unix_socket(p))
+            .cloned();
 
-        let host_gizlet = find_host_executable("gizlet", &["/usr/bin/gizlet"]);
+        let host_gizlet = find_host_gizlet();
         let host_input_sh = resolve_host_gizlet_input(host_gizlet.as_deref());
 
-        let base_tmp = if Path::new("/run").is_dir()
-            && unsafe { libc::access(c"/run".as_ptr(), libc::W_OK) == 0 }
-        {
-            PathBuf::from("/run")
-        } else {
-            std::env::temp_dir()
-        };
+        let base_tmp = choose_staging_base(&canon_save, &canon_dir)?;
         let session_dir = base_tmp.join(format!("pm-session.{}", std::process::id()));
         let staging_root = session_dir.join("root");
         fs::create_dir_all(&staging_root)
             .map_err(|e| format!("create staging dir {}: {e}", staging_root.display()))?;
+        let _ = fs::set_permissions(&session_dir, fs::Permissions::from_mode(0o700));
 
-        if unsafe { libc::unshare(libc::CLONE_NEWPID) } != 0 {
+        let orig_euid = unsafe { libc::geteuid() };
+        let orig_egid = unsafe { libc::getegid() };
+        let need_userns = orig_euid != 0;
+        let mut in_userns = need_userns || is_in_user_namespace();
+
+        let mut unshare_flags = libc::CLONE_NEWPID;
+        if need_userns {
+            unshare_flags |= libc::CLONE_NEWUSER;
+        }
+        if unsafe { libc::unshare(unshare_flags) } != 0 {
             let err = io::Error::last_os_error();
             remove_session_dir(&session_dir);
-            return Err(format!("unshare(CLONE_NEWPID): {err}"));
+            let label = if need_userns {
+                "unshare(CLONE_NEWUSER | CLONE_NEWPID)"
+            } else {
+                "unshare(CLONE_NEWPID)"
+            };
+            return Err(format!("{label}: {err}"));
+        }
+        if need_userns {
+            if let Err(err) = setup_userns_id_maps(orig_euid, orig_egid) {
+                remove_session_dir(&session_dir);
+                return Err(err);
+            }
+            in_userns = true;
         }
 
         let signals = SignalMonitor::install()?;
@@ -1042,6 +1420,7 @@ mod linux {
                 host_input_sh: host_input_sh.as_deref(),
                 parent_liveness_fd: liveness_rfd,
                 signals: &signals,
+                in_userns,
             }) {
                 Ok(c) => c,
                 Err(msg) => {
@@ -1079,5 +1458,45 @@ mod linux {
 
         remove_session_dir(&session_dir);
         Ok(exit_code)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::net::UnixListener;
+
+        #[test]
+        fn unix_socket_detection_handles_sockets_and_rejects_regular_files() {
+            let dir = std::env::temp_dir().join(format!("pm-sock-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+
+            let sock_path = dir.join("broker.sock");
+            let _listener = UnixListener::bind(&sock_path).unwrap();
+            assert!(is_unix_socket(&sock_path));
+
+            let reg_path = dir.join("regular.txt");
+            fs::write(&reg_path, b"hi").unwrap();
+            assert!(!is_unix_socket(&reg_path));
+            assert!(!is_unix_socket(Path::new("relative.sock")));
+
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn staging_base_never_chooses_inside_save_or_port_dir() {
+            let root = std::env::temp_dir().join(format!("pm-stage-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let save = root.join("save");
+            let port = root.join("port");
+            fs::create_dir_all(&save).unwrap();
+            fs::create_dir_all(&port).unwrap();
+
+            let chosen = choose_staging_base(&save, &port).unwrap();
+            assert!(!chosen.starts_with(&save));
+            assert!(!chosen.starts_with(&port));
+
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }
