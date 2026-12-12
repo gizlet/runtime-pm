@@ -1,5 +1,5 @@
 load("@gizlet_os//devops/bazel/debian:defs.bzl", "debian_rootfs")
-load(":defs.bzl", "pm_binary", "pm_cow", "pm_gl4es", "pm_gptokeyb2", "pm_rt1_fixture", "pm_runtime")
+load(":defs.bzl", "pm_binary", "pm_cow", "pm_gl4es", "pm_gptokeyb2", "pm_rt1_fixture", "pm_runtime", "pm_vm_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -28,6 +28,7 @@ pm_gptokeyb2(
     name = "gptokeyb2",
     license_out = "gptokeyb2-GPL-2.0.txt",
     out = "gptokeyb2.tar.gz",
+    patch = ":gptokeyb2-uinput-sock.patch",
     root = ":build-root",
     source = "@upstream_archives//:gptokeyb2.tar.gz",
 )
@@ -79,5 +80,25 @@ pm_rt1_fixture(
     name = "rt1-fixture",
     debs = "@forky_rt1//:debs",
     out = "rt1-fixture.tar",
+    root = ":build-root",
+)
+
+pm_vm_test(
+    name = "uinput_sock_test",
+    size = "small",
+    timeout = "moderate",
+    src = "//:scripts/uinput-sock-test.sh",
+    cpus = 4,
+    data = [
+        ":pm",
+        ":rt1-fixture",
+        ":runtime.sqfs",
+    ],
+    guest_args = [
+        "$(rootpath :pm)",
+        "$(rootpath :runtime.sqfs)",
+        "$(rootpath :rt1-fixture)",
+    ],
+    mem = 4096,
     root = ":build-root",
 )

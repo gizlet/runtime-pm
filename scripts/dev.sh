@@ -35,6 +35,7 @@ syntax_check() {
         scripts/dev.sh \
         scripts/ci.sh \
         scripts/smoke-test.sh \
+        scripts/uinput-sock-test.sh \
         runtime/gptokeyb2.sh \
         runtime/gl4es.sh \
         runtime/pm_cow.sh \
@@ -60,6 +61,7 @@ case ${1:-} in
         syntax_check
         cargo test --locked
         "$bazel" build //runtime:pm //runtime:runtime //runtime:gptokeyb2-license //runtime:gl4es-license
+        "$bazel" test --test_output=errors //runtime:uinput_sock_test
         ;;
     package)
         if [ "$#" -gt 2 ] || [ "${2:-$target}" != "$target" ]; then

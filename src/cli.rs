@@ -34,6 +34,7 @@ pub struct EnvConfig {
     pub sdl_videodriver: Option<String>,
     pub sdl_audiodriver: Option<String>,
     pub broker: Option<PathBuf>,
+    pub uinput_sock: Option<PathBuf>,
 }
 
 /// Complete validated invocation for `pm run`.
@@ -260,6 +261,7 @@ pub fn env_config_from_map(map: &HashMap<String, String>) -> Result<EnvConfig, S
         sdl_videodriver: non_empty_env(map, "SDL_VIDEODRIVER"),
         sdl_audiodriver: non_empty_env(map, "SDL_AUDIODRIVER"),
         broker: non_empty_env(map, "GIZLET_BROKER").map(PathBuf::from),
+        uinput_sock: non_empty_env(map, "GIZLET_UINPUT_SOCK").map(PathBuf::from),
     })
 }
 
@@ -401,6 +403,10 @@ mod tests {
             "GIZLET_BROKER".into(),
             "/run/gizlet/broker/0123456789abcdef.sock".into(),
         );
+        map.insert(
+            "GIZLET_UINPUT_SOCK".into(),
+            "/run/gizlet/uinput/0123456789abcdef.sock".into(),
+        );
         let env = env_config_from_map(&map).unwrap();
         let cmd = parse_args(&s(&["run", "--entry=launch.sh"]), env).unwrap();
         let Command::Run(cfg) = cmd else {
@@ -417,6 +423,10 @@ mod tests {
         assert_eq!(
             cfg.env.broker,
             Some(PathBuf::from("/run/gizlet/broker/0123456789abcdef.sock"))
+        );
+        assert_eq!(
+            cfg.env.uinput_sock,
+            Some(PathBuf::from("/run/gizlet/uinput/0123456789abcdef.sock"))
         );
         assert_eq!(cfg.env.runtimes.len(), 1);
         assert_eq!(cfg.env.runtimes[0].mount_names, vec!["frt_3.5.2.squashfs"]);
@@ -515,6 +525,14 @@ cd "$GAMEDIR"
         assert!(parse_args(&s(&["run", "--dir=/x", "--entry=a.sh"]), env.clone()).is_err());
         assert!(parse_args(&s(&["run", "--dir"]), env.clone()).is_err());
         assert!(parse_args(&s(&["run", "--unknown"]), env).is_err());
+    }
+
+    #[test]
+    fn blank_uinput_sock_env_is_ignored() {
+        let mut map = HashMap::new();
+        map.insert("GIZLET_UINPUT_SOCK".into(), "   ".into());
+        let env = env_config_from_map(&map).unwrap();
+        assert_eq!(env.uinput_sock, None);
     }
 
     #[test]

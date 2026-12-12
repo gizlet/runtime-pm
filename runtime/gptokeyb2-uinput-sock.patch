@@ -1,0 +1,695 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -28,6 +28,8 @@
+     src/keys.c
+     src/main.c
+     src/state.c
++    src/uinput_sock.c
++    src/uinput_sock.h
+     src/util.c
+     src/xbox360.c
+     )
+--- a/src/gptokeyb2.h
++++ b/src/gptokeyb2.h
+@@ -57,6 +57,7 @@
+ #include <SDL.h>
+ 
+ #include "interpose.h"
++#include "uinput_sock.h"
+ 
+ #define GPTK2_VERSION "2.00.03"
+ 
+--- a/src/keyboard.c
++++ b/src/keyboard.c
+@@ -41,6 +41,34 @@
+ 
+ void setupFakeAbsoluteMouseDevice()
+ {
++    if (uinput_sock_path() != NULL)
++    {
++        bool need_abs = false;
++        for (gptokeyb_config *cfg = root_config; cfg != NULL; cfg = cfg->next)
++        {
++            if (cfg->left_analog_as_absolute_mouse == MOUSE_MOVEMENT_ON ||
++                cfg->right_analog_as_absolute_mouse == MOUSE_MOVEMENT_ON)
++            {
++                need_abs = true;
++                break;
++            }
++        }
++        if (!need_abs)
++        {
++            abs_uinp_fd = -1;
++            return;
++        }
++        int sock_fd = uinput_sock_create("mouse", "gptokeyb2-mouse");
++        if (sock_fd < 0)
++        {
++            fprintf(stderr, "Warning: unable to create mouse device via GIZLET_UINPUT_SOCK\n");
++            abs_uinp_fd = -1;
++            return;
++        }
++        abs_uinp_fd = sock_fd;
++        return;
++    }
++
+     struct uinput_user_dev device;
+ 
+     memset(&device, 0, sizeof(device));
+@@ -94,6 +122,18 @@
+ 
+ void setupFakeKeyboardMouseDevice()
+ {
++    if (uinput_sock_path() != NULL)
++    {
++        int sock_fd = uinput_sock_create("combo", "gptokeyb2");
++        if (sock_fd < 0)
++        {
++            fprintf(stderr, "Unable to create combo device via GIZLET_UINPUT_SOCK\n");
++            exit(255);
++        }
++        kb_uinp_fd = sock_fd;
++        return;
++    }
++
+     struct uinput_user_dev device;
+     
+     memset(&device, 0, sizeof(device));
+--- a/src/main.c
++++ b/src/main.c
+@@ -35,8 +35,10 @@
+ *
+ */
+ 
++#define _GNU_SOURCE
+ #include "gptokeyb2.h"
+ #include <linux/uinput.h>
++#include <signal.h>
+ #include <stdbool.h>
+ 
+ #define MAX_PROCESS_NAME 64
+@@ -48,10 +50,18 @@
+ #endif
+ 
+ // ioctls prevent these from being on the same fd
+-int xbox_uinp_fd = 0; // fake xbox controller
+-int kb_uinp_fd = 0;  // fake relative mouse and keyboard
+-int abs_uinp_fd = 0; // fake absolute position mouse
++int xbox_uinp_fd = -1; // fake xbox controller
++int kb_uinp_fd = -1;   // fake relative mouse and keyboard
++int abs_uinp_fd = -1;  // fake absolute position mouse
+ 
++static volatile sig_atomic_t terminate_requested = 0;
++
++static void handle_term_signal(int sig)
++{
++    (void)sig;
++    terminate_requested = 1;
++}
++
+ bool xbox360_mode=false;
+ bool config_mode=false;
+ 
+@@ -80,9 +90,9 @@
+     config_init();
+     input_init();
+ 
+-    xbox_uinp_fd = 0;
+-    kb_uinp_fd = 0;
+-    abs_uinp_fd = 0;
++    xbox_uinp_fd = -1;
++    kb_uinp_fd = -1;
++    abs_uinp_fd = -1;
+ 
+     char* env_home = SDL_getenv("HOME");
+     if (env_home)
+@@ -395,6 +405,16 @@
+     if (strlen(game_prefix) > 0)
+         printf("Game prefix '%s'\n", game_prefix);
+ 
++    // Install signal handlers before SDL_Init and device setup so SIGTERM/SIGINT
++    // always terminate promptly and send DESTROY to GIZLET_UINPUT_SOCK.
++    struct sigaction sa;
++    memset(&sa, 0, sizeof(sa));
++    sa.sa_handler = handle_term_signal;
++    sigemptyset(&sa.sa_mask);
++    (void)sigaction(SIGTERM, &sa, NULL);
++    (void)sigaction(SIGINT, &sa, NULL);
++    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
++
+     // SDL initialization and main loop
+     if (SDL_Init(SDL_INIT_GAMECONTROLLER | SDL_INIT_TIMER) != 0)
+     {
+@@ -414,12 +434,16 @@
+     if (config_mode || xbox360_mode)
+     {
+         // fake keyboard and mouse for any key input (and maybe mouse input)
+-        setupFakeKeyboardMouseDevice();
++        if (uinput_sock_path() == NULL || config_mode || want_pc_quit)
++        {
++            setupFakeKeyboardMouseDevice();
++        }
+ 
+         if (xbox360_mode)
+         {
+             // seperately setup the fake xbox controller
+             printf("Running in Fake Xbox 360 Mode\n");
++            fflush(stdout);
+             setupFakeXbox360Device();
+ 
+             // disable the fake mouse overlay configs
+@@ -429,6 +453,7 @@
+         {
+             // or setup the absolute position mouse just in case
+             printf("Running in Fake Keyboard mode\n");
++            fflush(stdout);
+             setupFakeAbsoluteMouseDevice();
+         }
+ 
+@@ -442,9 +467,9 @@
+     vector2d mouse_move;
+     float slow_scale = (100.0 / (float)(current_state.mouse_slow_scale));
+ 
+-    while (current_state.running)
++    while (current_state.running && !terminate_requested)
+     {
+-        while (current_state.running && SDL_PollEvent(&event))
++        while (current_state.running && !terminate_requested && SDL_PollEvent(&event))
+         {
+             handleInputEvent(&event);
+         }
+@@ -519,48 +544,65 @@
+             }
+         }
+ 
+-        if (mouse_moved) {
++        if (terminate_requested) {
++            current_state.running = false;
++        }
++        else if (mouse_moved) {
+             // sleep.
+             // TODO: FIX ME
+             SDL_Delay(current_state.mouse_delay);
+         }
+         else if ((repeat_timeout = state_repeat_timeout()) >= 0) {
+             // A held button is repeating, wake up in time for the next repeat even without new events.
+-            if (SDL_WaitEventTimeout(&event, repeat_timeout))
++            int wait_ms = repeat_timeout > 25 ? 25 : repeat_timeout;
++            if (SDL_WaitEventTimeout(&event, wait_ms))
+                 handleInputEvent(&event);
+         }
+         else {
+-            // GPTK2_DEBUG("-- WAIT FOR EVENT --\n");
+-            if (!SDL_WaitEvent(&event))
+-            {
+-                printf("SDL_WaitEvent() failed: %s\n", SDL_GetError());
+-                return -1;
+-            }
+-
+-            handleInputEvent(&event);
++            // Poll with a short timeout so SIGTERM/SIGINT exits promptly even when idle.
++            if (SDL_WaitEventTimeout(&event, 25))
++                handleInputEvent(&event);
+         }
+     }
+ 
+     SDL_Quit();
+ 
+     /*
+-     * Give userspace some time to read the events before we destroy the
+-     * device with UI_DEV_DESTROY.
++     * Give userspace some time to read the events before we destroy a direct
++     * /dev/uinput device with UI_DEV_DESTROY. Skip the sleep in broker mode or
++     * on signal termination so DESTROY completes cleanly before shutdown.
+      */
+-    sleep(1);
++    if (uinput_sock_path() == NULL && !terminate_requested) {
++        sleep(1);
++    }
+ 
+     /* Clean up */
+-    if (kb_uinp_fd) {
+-        ioctl(kb_uinp_fd, UI_DEV_DESTROY);
+-        close(kb_uinp_fd);
++    if (kb_uinp_fd >= 0) {
++        if (uinput_sock_is_tracked(kb_uinp_fd)) {
++            uinput_sock_destroy(kb_uinp_fd);
++        } else {
++            ioctl(kb_uinp_fd, UI_DEV_DESTROY);
++            close(kb_uinp_fd);
++        }
++        kb_uinp_fd = -1;
+     }
+-    if (xbox_uinp_fd) {
+-        ioctl(xbox_uinp_fd, UI_DEV_DESTROY);
+-        close(xbox_uinp_fd);
++    if (xbox_uinp_fd >= 0) {
++        if (uinput_sock_is_tracked(xbox_uinp_fd)) {
++            uinput_sock_destroy(xbox_uinp_fd);
++        } else {
++            ioctl(xbox_uinp_fd, UI_DEV_DESTROY);
++            close(xbox_uinp_fd);
++        }
++        xbox_uinp_fd = -1;
+     }
+-    if (abs_uinp_fd) {
+-        ioctl(abs_uinp_fd, UI_DEV_DESTROY);
+-        close(abs_uinp_fd);
++    if (abs_uinp_fd >= 0) {
++        if (uinput_sock_is_tracked(abs_uinp_fd)) {
++            uinput_sock_destroy(abs_uinp_fd);
++        } else {
++            ioctl(abs_uinp_fd, UI_DEV_DESTROY);
++            close(abs_uinp_fd);
++        }
++        abs_uinp_fd = -1;
+     }
+ 
+     config_quit();
+--- /dev/null
++++ b/src/uinput_sock.c
+@@ -0,0 +1,352 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#define _GNU_SOURCE
++
++#include "uinput_sock.h"
++
++#include <errno.h>
++#include <inttypes.h>
++#include <limits.h>
++#include <linux/input.h>
++#include <poll.h>
++#include <signal.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++
++#define MAX_SOCK_SLOTS 8
++#define SOCK_BUF_CAP 1024
++
++typedef struct {
++    int fd;
++    char buf[SOCK_BUF_CAP];
++    size_t len;
++    bool broken;
++} uinput_sock_slot;
++
++static uinput_sock_slot g_slots[MAX_SOCK_SLOTS];
++static bool g_slots_inited = false;
++
++static void ensure_slots_init(void)
++{
++    if (g_slots_inited)
++        return;
++    for (size_t i = 0; i < MAX_SOCK_SLOTS; i++)
++    {
++        g_slots[i].fd = -1;
++        g_slots[i].len = 0;
++        g_slots[i].broken = false;
++    }
++    g_slots_inited = true;
++}
++
++static uinput_sock_slot *find_slot(int fd)
++{
++    if (fd < 0)
++        return NULL;
++    ensure_slots_init();
++    for (size_t i = 0; i < MAX_SOCK_SLOTS; i++)
++    {
++        if (g_slots[i].fd == fd)
++            return &g_slots[i];
++    }
++    return NULL;
++}
++
++static uinput_sock_slot *alloc_slot(void)
++{
++    ensure_slots_init();
++    for (size_t i = 0; i < MAX_SOCK_SLOTS; i++)
++    {
++        if (g_slots[i].fd < 0)
++            return &g_slots[i];
++    }
++    return NULL;
++}
++
++const char *uinput_sock_path(void)
++{
++    const char *path = getenv("GIZLET_UINPUT_SOCK");
++    if (path == NULL || path[0] == '\0')
++        return NULL;
++    return path;
++}
++
++static bool valid_kind(const char *kind)
++{
++    if (kind == NULL)
++        return false;
++    return strcmp(kind, "keyboard") == 0 ||
++           strcmp(kind, "mouse") == 0 ||
++           strcmp(kind, "combo") == 0 ||
++           strcmp(kind, "gamepad") == 0;
++}
++
++static bool valid_name(const char *name)
++{
++    if (name == NULL)
++        return false;
++    size_t len = strlen(name);
++    if (len == 0 || len > 64)
++        return false;
++    for (size_t i = 0; i < len; i++)
++    {
++        unsigned char c = (unsigned char)name[i];
++        if (c < 0x20 || c > 0x7E)
++            return false;
++    }
++    return true;
++}
++
++static long long monotonic_ms(void)
++{
++    struct timespec ts;
++    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
++        return 0;
++    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
++}
++
++static bool send_all(int fd, const char *data, size_t len)
++{
++    size_t sent = 0;
++    while (sent < len)
++    {
++        ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
++        if (n < 0)
++        {
++            if (errno == EINTR)
++                continue;
++            return false;
++        }
++        if (n == 0)
++            return false;
++        sent += (size_t)n;
++    }
++    return true;
++}
++
++static bool read_reply_line(int fd, char *out, size_t out_cap, int timeout_ms)
++{
++    if (out_cap < 2)
++        return false;
++
++    long long deadline = monotonic_ms() + (long long)timeout_ms;
++    size_t len = 0;
++    while (len + 1 < out_cap)
++    {
++        long long rem = deadline - monotonic_ms();
++        if (rem < 0)
++            rem = 0;
++
++        struct pollfd pfd;
++        pfd.fd = fd;
++        pfd.events = POLLIN;
++        pfd.revents = 0;
++        int rc = poll(&pfd, 1, (int)(rem > INT_MAX ? INT_MAX : rem));
++        if (rc < 0)
++        {
++            if (errno == EINTR)
++                continue;
++            return false;
++        }
++        if (rc == 0)
++            return false;
++
++        char ch = '\0';
++        ssize_t n = recv(fd, &ch, 1, 0);
++        if (n < 0)
++        {
++            if (errno == EINTR)
++                continue;
++            return false;
++        }
++        if (n == 0)
++            return false;
++        if (ch == '\n')
++        {
++            if (len > 0 && out[len - 1] == '\r')
++                len--;
++            out[len] = '\0';
++            return true;
++        }
++        out[len++] = ch;
++    }
++    return false;
++}
++
++int uinput_sock_create(const char *kind, const char *name)
++{
++    const char *path = uinput_sock_path();
++    if (path == NULL)
++        return -1;
++
++    if (!valid_kind(kind) || !valid_name(name))
++    {
++        fprintf(stderr, "gptokeyb2: invalid uinput CREATE arguments\n");
++        return -1;
++    }
++
++    uinput_sock_slot *slot = alloc_slot();
++    if (slot == NULL)
++    {
++        fprintf(stderr, "gptokeyb2: too many open GIZLET_UINPUT_SOCK devices\n");
++        return -1;
++    }
++
++    struct sigaction ign;
++    memset(&ign, 0, sizeof(ign));
++    ign.sa_handler = SIG_IGN;
++    sigemptyset(&ign.sa_mask);
++    (void)sigaction(SIGPIPE, &ign, NULL);
++
++    struct sockaddr_un addr;
++    memset(&addr, 0, sizeof(addr));
++    size_t path_len = strlen(path);
++    if (path_len >= sizeof(addr.sun_path))
++    {
++        fprintf(stderr, "gptokeyb2: GIZLET_UINPUT_SOCK path too long: %s\n", path);
++        return -1;
++    }
++    addr.sun_family = AF_UNIX;
++    memcpy(addr.sun_path, path, path_len + 1);
++
++    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
++    if (fd < 0)
++    {
++        fprintf(stderr, "gptokeyb2: socket(AF_UNIX) failed: %s\n", strerror(errno));
++        return -1;
++    }
++
++    struct timeval tv;
++    tv.tv_sec = 5;
++    tv.tv_usec = 0;
++    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++    while (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0)
++    {
++        if (errno == EINTR)
++            continue;
++        fprintf(stderr, "gptokeyb2: connect(%s) failed: %s\n", path, strerror(errno));
++        close(fd);
++        return -1;
++    }
++
++    char req[128];
++    int req_len = snprintf(req, sizeof(req), "CREATE %s %s\n", kind, name);
++    if (req_len <= 0 || (size_t)req_len >= sizeof(req))
++    {
++        close(fd);
++        return -1;
++    }
++    if (!send_all(fd, req, (size_t)req_len))
++    {
++        fprintf(stderr, "gptokeyb2: failed sending CREATE to %s: %s\n", path, strerror(errno));
++        close(fd);
++        return -1;
++    }
++
++    char reply[256];
++    if (!read_reply_line(fd, reply, sizeof(reply), 5000))
++    {
++        fprintf(stderr, "gptokeyb2: no reply to CREATE %s %s from %s\n", kind, name, path);
++        close(fd);
++        return -1;
++    }
++    if (strcmp(reply, "OK") != 0)
++    {
++        fprintf(stderr, "gptokeyb2: GIZLET_UINPUT_SOCK rejected CREATE %s %s: %s\n",
++                kind, name, reply);
++        close(fd);
++        return -1;
++    }
++
++    tv.tv_sec = 1;
++    tv.tv_usec = 0;
++    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
++
++    slot->fd = fd;
++    slot->len = 0;
++    slot->broken = false;
++    return fd;
++}
++
++static bool flush_slot(uinput_sock_slot *slot)
++{
++    if (slot->len == 0)
++        return !slot->broken;
++    bool ok = send_all(slot->fd, slot->buf, slot->len);
++    slot->len = 0;
++    if (!ok)
++    {
++        if (!slot->broken)
++        {
++            fprintf(stderr, "gptokeyb2: GIZLET_UINPUT_SOCK write failed: %s\n", strerror(errno));
++        }
++        slot->broken = true;
++    }
++    return ok;
++}
++
++bool uinput_sock_emit(int fd, int type, int code, int val)
++{
++    uinput_sock_slot *slot = find_slot(fd);
++    if (slot == NULL || slot->broken)
++        return false;
++
++    if (type < 0 || type > 65535 || code < 0 || code > 65535)
++        return false;
++
++    char line[64];
++    int n = snprintf(line, sizeof(line), "EV %u %u %" PRId32 "\n",
++                     (unsigned int)(uint16_t)type,
++                     (unsigned int)(uint16_t)code,
++                     (int32_t)val);
++    if (n <= 0 || (size_t)n >= sizeof(line))
++        return false;
++
++    if (slot->len + (size_t)n > sizeof(slot->buf))
++    {
++        if (!flush_slot(slot))
++            return false;
++    }
++
++    memcpy(slot->buf + slot->len, line, (size_t)n);
++    slot->len += (size_t)n;
++
++    if (type == EV_SYN)
++        return flush_slot(slot);
++    return true;
++}
++
++void uinput_sock_destroy(int fd)
++{
++    uinput_sock_slot *slot = find_slot(fd);
++    if (slot != NULL)
++    {
++        if (!slot->broken)
++        {
++            (void)flush_slot(slot);
++            if (!slot->broken && send_all(slot->fd, "DESTROY\n", 8))
++            {
++                char reply[128];
++                (void)read_reply_line(slot->fd, reply, sizeof(reply), 250);
++            }
++        }
++        slot->fd = -1;
++        slot->len = 0;
++        slot->broken = false;
++    }
++    if (fd >= 0)
++        close(fd);
++}
++
++bool uinput_sock_is_tracked(int fd)
++{
++    return find_slot(fd) != NULL;
++}
+--- /dev/null
++++ b/src/uinput_sock.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef __GPTOKEYB2_UINPUT_SOCK_H__
++#define __GPTOKEYB2_UINPUT_SOCK_H__ 1
++
++#include <stdbool.h>
++
++/* Returns the GIZLET_UINPUT_SOCK path when set and non-empty, otherwise NULL. */
++const char *uinput_sock_path(void);
++
++/* Connects to GIZLET_UINPUT_SOCK, sends `CREATE <kind> <name>\n`, and verifies
++ * the `OK\n` reply. Returns a tracked socket fd >= 0 on success, or -1 on error. */
++int uinput_sock_create(const char *kind, const char *name);
++
++/* Appends `EV <type> <code> <val>\n` to the socket's buffer and flushes on EV_SYN
++ * (or when the buffer is full). Returns true on success. */
++bool uinput_sock_emit(int fd, int type, int code, int val);
++
++/* Flushes any pending buffered events, sends `DESTROY\n`, waits briefly for reply,
++ * unregisters `fd`, and closes the socket. */
++void uinput_sock_destroy(int fd);
++
++/* Returns true when `fd` is currently tracked as a GIZLET_UINPUT_SOCK device. */
++bool uinput_sock_is_tracked(int fd);
++
++#endif
+--- a/src/util.c
++++ b/src/util.c
+@@ -307,6 +307,15 @@
+ 
+ void emit(int fd, int type, int code, int val)
+ {
++    if (fd < 0)
++        return;
++
++    if (uinput_sock_is_tracked(fd))
++    {
++        uinput_sock_emit(fd, type, code, val);
++        return;
++    }
++
+     struct input_event ev;
+ 
+     ev.type = type;
+--- a/src/xbox360.c
++++ b/src/xbox360.c
+@@ -53,6 +53,23 @@
+ 
+ void setupFakeXbox360Device()
+ {
++    if (uinput_sock_path() != NULL)
++    {
++        int sock_fd = uinput_sock_create("gamepad", "gptokeyb2-gamepad");
++        if (sock_fd < 0)
++        {
++            fprintf(stderr, "Unable to create gamepad device via GIZLET_UINPUT_SOCK\n");
++            if (kb_uinp_fd >= 0 && uinput_sock_is_tracked(kb_uinp_fd))
++            {
++                uinput_sock_destroy(kb_uinp_fd);
++                kb_uinp_fd = -1;
++            }
++            exit(255);
++        }
++        xbox_uinp_fd = sock_fd;
++        return;
++    }
++
+     struct uinput_user_dev device;
+     
+     memset(&device, 0, sizeof(device));
