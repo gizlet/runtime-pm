@@ -28,6 +28,9 @@ cleanup() {
         rmdir /data/profiles 2>/dev/null || true
         rmdir /data 2>/dev/null || true
     fi
+    if [ -d "$work/tiny_save" ]; then
+        umount "$work/tiny_save" 2>/dev/null || true
+    fi
     rm -rf --one-file-system "$work"
 }
 trap cleanup EXIT
@@ -90,7 +93,7 @@ for req in \
     opt/tools/PortMaster/pm_platform_helper opt/tools/PortMaster/pm_finish \
     opt/tools/PortMaster/pm_message opt/tools/PortMaster/harbourmaster \
     opt/tools/PortMaster/gptokeyb2 opt/tools/PortMaster/libinterpose.aarch64.so \
-    usr/lib/gl4es/libGL.so.1; do
+    usr/lib/gl4es/libGL.so.1 usr/lib/libpm_cow.so; do
     [ -e "$rootfs/$req" ] || fail "missing $req in runtime.sqfs"
 done
 
@@ -140,6 +143,7 @@ for elf in \
     "$rootfs/opt/tools/PortMaster/gptokeyb2" \
     "$rootfs/opt/tools/PortMaster/libinterpose.aarch64.so" \
     "$rootfs/usr/lib/gl4es/libGL.so.1" \
+    "$rootfs/usr/lib/libpm_cow.so" \
     "$rt1/lib/libSDL2-2.0.so.0" \
     "$rt1/lib/libSDL3.so.0"; do
     out=$("$rt1/lib/ld-linux-aarch64.so.1" --library-path "$lib_path" --list "$elf" 2>&1) || {
@@ -399,18 +403,443 @@ fi
 [ "$(cat /data/profiles/.pm_smoke_keep)" = "keep-me" ] || fail "cleanup touched /data/profiles!"
 [ -c /dev/null ] || fail "cleanup affected /dev!"
 
-step "Smoke test unprivileged pm run (UID 20000, NoNewPrivs=1, CLONE_NEWUSER, userxattr OverlayFS, GIZLET_BROKER)"
+step "Smoke test unprivileged pm run (UID 20000, NoNewPrivs=1, CLONE_NEWUSER, libpm_cow.so, ENOSPC, setsid cleanup)"
 chmod 0755 "$work"
 chmod -R a+rX "$rt1" "$rootfs" "$port" "$frt" "$mock_bin" "$pkg"
 unpriv_save=$work/unpriv_save
 unpriv_save2=$work/unpriv_save2
-mkdir -p "$unpriv_save" "$unpriv_save2"
-chown 20000:20000 "$unpriv_save" "$unpriv_save2"
-chmod 0700 "$unpriv_save" "$unpriv_save2"
+unpriv_detached_save=$work/unpriv_detached_save
+tiny_save=$work/tiny_save
+mkdir -p "$unpriv_save" "$unpriv_save2" "$unpriv_detached_save" "$tiny_save"
+chown 20000:20000 "$unpriv_save" "$unpriv_save2" "$unpriv_detached_save"
+chmod 0700 "$unpriv_save" "$unpriv_save2" "$unpriv_detached_save"
+mount -t tmpfs -o mode=0700,uid=20000,gid=20000,size=1m tmpfs "$tiny_save"
 
 unpriv_port=$work/unpriv_port
-mkdir -p "$unpriv_port"
+mkdir -p "$unpriv_port/sub/deep" "$unpriv_port/bulk"
 printf 'unpriv-ro\n' > "$unpriv_port/ro_file.txt"
+printf 'fopen-init:' > "$unpriv_port/sub/deep/ro_fopen.txt"
+printf 'sym-init\n' > "$unpriv_port/sub/deep/sym_target.txt"
+ln -sf sym_target.txt "$unpriv_port/sub/deep/sym_link"
+ln -sf /etc/hosts "$unpriv_port/sub/deep/escape_link"
+printf 'zero-trunc-initial-data\n' > "$unpriv_port/sub/deep/trunc_zero.bin"
+
+python3 - "$unpriv_port" <<'PY'
+import pathlib, sys
+
+base = pathlib.Path(sys.argv[1])
+deep = base / "sub" / "deep"
+
+# > 4 MiB root-owned assets (plus 32 MiB filler = > 50 MiB total lowerdir).
+def make_marked(path: pathlib.Path, size: int, head: bytes, tail: bytes):
+    with path.open("wb") as f:
+        f.write(head)
+        fill_len = size - len(head) - len(tail)
+        chunk = b"PM-ASSET-" * 128
+        while fill_len > 0:
+            part = chunk[:min(len(chunk), fill_len)]
+            f.write(part)
+            fill_len -= len(part)
+        f.write(tail)
+
+make_marked(deep / "big_rw.bin", 6 * 1024 * 1024, b"BIG-START-012345", b"BIG-TAIL-6789ABC")
+make_marked(deep / "big_chmod.bin", 5 * 1024 * 1024, b"CHMOD-HEAD", b"CHMOD-TAIL")
+make_marked(deep / "big_trunc.bin", 5 * 1024 * 1024, b"TRUNC-PREFIX-XYZ", b"TRUNC-TAIL")
+make_marked(deep / "big_utime.bin", 5 * 1024 * 1024, b"UTIME-HEAD", b"UTIME-TAIL")
+make_marked(deep / "enospc_6m.bin", 6 * 1024 * 1024, b"ENOSPC-HEAD", b"ENOSPC-TAIL-INTACT")
+make_marked(deep / "concurrent_5m.bin", 5 * 1024 * 1024, b"CONC-HEAD-012345", b"CONC-TAIL-012345")
+make_marked(deep / "fork_a_12m.bin", 12 * 1024 * 1024, b"FORK-A-HEAD-0123", b"FORK-A-TAIL-0123")
+make_marked(deep / "fork_b_5m.bin", 5 * 1024 * 1024, b"FORK-B-HEAD-0123", b"FORK-B-TAIL-0123")
+
+(base / "static_cfg.ini").write_text("static-before\n", encoding="utf-8")
+(deep / "static_nested.txt").write_text("nested-before\n", encoding="utf-8")
+
+with (base / "bulk" / "filler_32m.bin").open("wb") as f:
+    f.truncate(32 * 1024 * 1024)
+PY
+
+cat > "$work/static_probe.c" <<'EOF'
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+static int sys_openat(int dfd, const char *p, int flags, mode_t mode) {
+    return (int)syscall(SYS_openat, dfd, p, flags, (unsigned int)mode);
+}
+
+int main(int argc, char **argv) {
+    if (argc != 2) {
+        return 2;
+    }
+    const char *gd = argv[1];
+    char p1[1024], p2[1024];
+    snprintf(p1, sizeof(p1), "%s/static_cfg.ini", gd);
+    snprintf(p2, sizeof(p2), "%s/sub/deep/static_nested.txt", gd);
+
+    int fd1 = sys_openat(AT_FDCWD, p1, O_RDWR, 0);
+    if (fd1 < 0) {
+        perror("static SYS_openat static_cfg.ini");
+        return 1;
+    }
+    const char *msg1 = "static-wrote!\n";
+    if ((long)syscall(SYS_lseek, fd1, 0, SEEK_SET) != 0 ||
+        (long)syscall(SYS_write, fd1, msg1, strlen(msg1)) != (long)strlen(msg1)) {
+        perror("static write p1");
+        return 1;
+    }
+    syscall(SYS_close, fd1);
+
+    int fd2 = sys_openat(AT_FDCWD, p2, O_WRONLY | O_APPEND, 0);
+    if (fd2 < 0) {
+        perror("static SYS_openat static_nested.txt");
+        return 1;
+    }
+    const char *msg2 = "static-append\n";
+    if ((long)syscall(SYS_write, fd2, msg2, strlen(msg2)) != (long)strlen(msg2)) {
+        perror("static write p2");
+        return 1;
+    }
+    syscall(SYS_close, fd2);
+
+    if (syscall(SYS_fchmodat, AT_FDCWD, p2, 0640, 0) != 0) {
+        perror("static SYS_fchmodat static_nested.txt");
+        return 1;
+    }
+    return 0;
+}
+EOF
+gcc -static -std=gnu11 -O2 "$work/static_probe.c" -o "$unpriv_port/static_probe"
+if readelf -l "$unpriv_port/static_probe" | grep -q 'INTERP'; then
+    fail "static_probe is unexpectedly dynamically linked"
+fi
+chmod 0755 "$unpriv_port/static_probe"
+
+cat > "$work/cow_probe.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+static void die(const char *msg) {
+    perror(msg);
+    exit(1);
+}
+
+struct fork_thread_arg {
+    const char *path;
+    int start_fd;
+    volatile int started;
+    volatile int done;
+};
+
+static void *fork_worker_fn(void *raw) {
+    struct fork_thread_arg *arg = (struct fork_thread_arg *)raw;
+    char ch = 0;
+    while (read(arg->start_fd, &ch, 1) < 0 && errno == EINTR) {}
+    arg->started = 1;
+    int fd = open(arg->path, O_RDWR);
+    if (fd < 0) {
+        perror("thread open fork_a_12m.bin");
+        arg->done = -1;
+        return NULL;
+    }
+    if (lseek(fd, 16, SEEK_SET) != 16 || write(fd, "THREAD-A-OK!", 12) != 12) {
+        perror("thread write fork_a_12m.bin");
+        close(fd);
+        arg->done = -1;
+        return NULL;
+    }
+    close(fd);
+    arg->done = 1;
+    return NULL;
+}
+
+static int test_concurrent_first_write(const char *path) {
+    int go_pipe[2];
+    if (pipe(go_pipe) != 0) die("pipe");
+    pid_t pids[4];
+    for (int i = 0; i < 4; i++) {
+        pid_t p = fork();
+        if (p < 0) die("fork concurrent");
+        if (p == 0) {
+            close(go_pipe[1]);
+            char ch = 0;
+            if (read(go_pipe[0], &ch, 1) != 1) _exit(2);
+            close(go_pipe[0]);
+
+            int fd = open(path, O_RDWR);
+            if (fd < 0) {
+                perror("concurrent open O_RDWR");
+                _exit(3);
+            }
+            char slot[32];
+            snprintf(slot, sizeof(slot), "SLOT-%02d-UPDATED!", i);
+            off_t off = 16 + (off_t)i * 32;
+            if (lseek(fd, off, SEEK_SET) != off || write(fd, slot, 16) != 16) {
+                perror("concurrent write");
+                close(fd);
+                _exit(4);
+            }
+            close(fd);
+            _exit(0);
+        }
+        pids[i] = p;
+    }
+    close(go_pipe[0]);
+    if (write(go_pipe[1], "GO!!", 4) != 4) die("write go_pipe");
+    close(go_pipe[1]);
+
+    for (int i = 0; i < 4; i++) {
+        int status = 0;
+        if (waitpid(pids[i], &status, 0) < 0) die("waitpid concurrent");
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            fprintf(stderr, "concurrent child %d failed status=%d\n", i, status);
+            return 1;
+        }
+    }
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) die("reopen concurrent");
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size != 5LL * 1024 * 1024) {
+        fprintf(stderr, "concurrent size mismatch\n");
+        return 1;
+    }
+    char hdr[256];
+    if (read(fd, hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) die("read concurrent hdr");
+    if (memcmp(hdr, "CONC-HEAD-012345", 16) != 0) {
+        fprintf(stderr, "concurrent header corrupted\n");
+        return 1;
+    }
+    for (int i = 0; i < 4; i++) {
+        char expected[32];
+        snprintf(expected, sizeof(expected), "SLOT-%02d-UPDATED!", i);
+        if (memcmp(hdr + 16 + i * 32, expected, 16) != 0) {
+            fprintf(stderr, "concurrent slot %d lost due to copy-up race!\n", i);
+            return 1;
+        }
+    }
+    char tail[16];
+    if (lseek(fd, st.st_size - 16, SEEK_SET) < 0 || read(fd, tail, 16) != 16) die("read concurrent tail");
+    if (memcmp(tail, "CONC-TAIL-012345", 16) != 0) {
+        fprintf(stderr, "concurrent tail corrupted\n");
+        return 1;
+    }
+    close(fd);
+    return 0;
+}
+
+static int test_fork_during_cow(const char *gd) {
+    char path_a[1024], path_b[1024];
+    snprintf(path_a, sizeof(path_a), "%s/sub/deep/fork_a_12m.bin", gd);
+    snprintf(path_b, sizeof(path_b), "%s/sub/deep/fork_b_5m.bin", gd);
+
+    int start_pipe[2];
+    if (pipe(start_pipe) != 0) die("pipe fork test");
+    struct fork_thread_arg arg = {
+        .path = path_a,
+        .start_fd = start_pipe[0],
+        .started = 0,
+        .done = 0,
+    };
+    pthread_t th;
+    if (pthread_create(&th, NULL, fork_worker_fn, &arg) != 0) die("pthread_create");
+
+    if (write(start_pipe[1], "1", 1) != 1) die("write start_pipe");
+    while (!arg.started) {
+        struct timespec ts = {0, 50000};
+        nanosleep(&ts, NULL);
+    }
+    char deep_dir[1024];
+    snprintf(deep_dir, sizeof(deep_dir), "%s/sub/deep", gd);
+    int saw_temp = 0;
+    for (int poll_i = 0; poll_i < 2000 && !arg.done && !saw_temp; poll_i++) {
+        DIR *d = opendir(deep_dir);
+        if (d != NULL) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (strncmp(ent->d_name, ".pm-cow.", 8) == 0) {
+                    saw_temp = 1;
+                    break;
+                }
+            }
+            closedir(d);
+        }
+        if (!saw_temp) {
+            struct timespec ts = {0, 100000};
+            nanosleep(&ts, NULL);
+        }
+    }
+
+    pid_t child = fork();
+    if (child < 0) die("fork during cow");
+    if (child == 0) {
+        int fd = open(path_b, O_RDWR);
+        if (fd < 0) _exit(10);
+        if (lseek(fd, 16, SEEK_SET) != 16 || write(fd, "FORK-CHILD-OK!", 14) != 14) {
+            close(fd);
+            _exit(11);
+        }
+        close(fd);
+        _exit(0);
+    }
+
+    int done_ok = 0;
+    for (int i = 0; i < 200; i++) {
+        int status = 0;
+        pid_t rc = waitpid(child, &status, WNOHANG);
+        if (rc == child) {
+            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                fprintf(stderr, "fork-during-cow child failed status=%d\n", status);
+                return 1;
+            }
+            done_ok = 1;
+            break;
+        }
+        struct timespec wait_ts = {0, 25000000};
+        nanosleep(&wait_ts, NULL);
+    }
+    if (!done_ok) {
+        kill(child, SIGKILL);
+        waitpid(child, NULL, 0);
+        fprintf(stderr, "fork-during-cow child deadlocked on inherited cow lock!\n");
+        return 1;
+    }
+
+    pthread_join(th, NULL);
+    close(start_pipe[0]);
+    close(start_pipe[1]);
+    if (arg.done != 1) {
+        fprintf(stderr, "fork worker thread failed\n");
+        return 1;
+    }
+
+    char buf[32];
+    int fda = open(path_a, O_RDONLY);
+    if (fda < 0 || lseek(fda, 0, SEEK_SET) != 0 || read(fda, buf, 28) != 28) die("verify fork_a");
+    if (memcmp(buf, "FORK-A-HEAD-0123THREAD-A-OK!", 28) != 0) {
+        fprintf(stderr, "fork_a content mismatch\n");
+        return 1;
+    }
+    close(fda);
+
+    int fdb = open(path_b, O_RDONLY);
+    if (fdb < 0 || lseek(fdb, 0, SEEK_SET) != 0 || read(fdb, buf, 30) != 30) die("verify fork_b");
+    if (memcmp(buf, "FORK-B-HEAD-0123FORK-CHILD-OK!", 30) != 0) {
+        fprintf(stderr, "fork_b content mismatch\n");
+        return 1;
+    }
+    close(fdb);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--expect-enospc") == 0) {
+        const char *p = argv[2];
+        errno = 0;
+        int fd = open(p, O_RDWR);
+        if (fd >= 0) {
+            fprintf(stderr, "expected ENOSPC opening %s, unexpectedly succeeded\n", p);
+            close(fd);
+            return 1;
+        }
+        if (errno != ENOSPC) {
+            fprintf(stderr, "expected errno=ENOSPC (%d), got %d (%s)\n", ENOSPC, errno, strerror(errno));
+            return 1;
+        }
+        return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--concurrent") == 0) {
+        return test_concurrent_first_write(argv[2]);
+    }
+    if (argc == 3 && strcmp(argv[1], "--fork-during-cow") == 0) {
+        return test_fork_during_cow(argv[2]);
+    }
+
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s <gamedir>\n", argv[0]);
+        return 2;
+    }
+    const char *gd = argv[1];
+    char path[1024];
+
+    /* 1. In-place O_RDWR patch on 6 MiB file preserves header, tail, and size. */
+    snprintf(path, sizeof(path), "%s/sub/deep/big_rw.bin", gd);
+    int fd = open(path, O_RDWR);
+    if (fd < 0) die("open big_rw.bin O_RDWR");
+    if (lseek(fd, 16, SEEK_SET) != 16) die("lseek 16");
+    if (write(fd, "PATCHED-IN-PLACE", 16) != 16) die("write patch");
+    close(fd);
+
+    fd = open(path, O_RDONLY);
+    if (fd < 0) die("reopen big_rw.bin");
+    struct stat st;
+    if (fstat(fd, &st) != 0) die("fstat big_rw.bin");
+    if (st.st_size != 6LL * 1024 * 1024) {
+        fprintf(stderr, "bad big_rw.bin size: %lld\n", (long long)st.st_size);
+        return 1;
+    }
+    char buf[32];
+    if (read(fd, buf, 32) != 32) die("read head");
+    if (memcmp(buf, "BIG-START-012345PATCHED-IN-PLACE", 32) != 0) {
+        fprintf(stderr, "header/patch mismatch\n");
+        return 1;
+    }
+    if (lseek(fd, st.st_size - 16, SEEK_SET) < 0) die("lseek tail");
+    if (read(fd, buf, 16) != 16) die("read tail");
+    if (memcmp(buf, "BIG-TAIL-6789ABC", 16) != 0) {
+        fprintf(stderr, "tail mismatch after O_RDWR copy-up\n");
+        return 1;
+    }
+    close(fd);
+
+    /* 2. fopen("a") appends without losing existing content. */
+    snprintf(path, sizeof(path), "%s/sub/deep/ro_fopen.txt", gd);
+    FILE *fp = fopen(path, "a");
+    if (!fp) die("fopen a");
+    if (fputs("appended", fp) < 0 || fclose(fp) != 0) die("fputs/fclose");
+
+    /* 3. freopen("r+") through symlink copies up target without clobbering symlink. */
+    snprintf(path, sizeof(path), "%s/sub/deep/sym_link", gd);
+    FILE *seed = fopen("/dev/null", "r");
+    if (!seed) die("fopen /dev/null");
+    FILE *rfp = freopen(path, "r+", seed);
+    if (!rfp) die("freopen sym_link r+");
+    if (fseek(rfp, 0, SEEK_END) != 0) die("fseek");
+    if (fputs("freopen-ok\n", rfp) < 0 || fclose(rfp) != 0) die("fputs freopen");
+    if (lstat(path, &st) != 0 || !S_ISLNK(st.st_mode)) {
+        fprintf(stderr, "sym_link ceased to be a symlink!\n");
+        return 1;
+    }
+
+    /* 4. Symlink escaping /pm/ports/ must NOT be copied up or opened RW. */
+    snprintf(path, sizeof(path), "%s/sub/deep/escape_link", gd);
+    int efd = open(path, O_WRONLY);
+    if (efd >= 0) {
+        fprintf(stderr, "escape_link unexpectedly opened O_WRONLY\n");
+        close(efd);
+        return 1;
+    }
+    return 0;
+}
+EOF
+gcc -std=gnu11 -O2 -D_FORTIFY_SOURCE=2 -pthread "$work/cow_probe.c" -o "$unpriv_port/cow_probe"
+chmod 0755 "$unpriv_port/cow_probe"
+
 cat > "$unpriv_port/unpriv_entry.sh" <<'EOF'
 #!/bin/bash
 set -eu
@@ -426,10 +855,19 @@ grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status || {
 }
 [ -n "${GIZLET_BROKER:-}" ] || { echo "GIZLET_BROKER was stripped" >&2; exit 1; }
 [ -S "$GIZLET_BROKER" ] || { echo "GIZLET_BROKER is not a socket inside container: $GIZLET_BROKER" >&2; exit 1; }
+[ "${LD_PRELOAD:-}" = "/usr/lib/libpm_cow.so" ] || {
+    echo "expected LD_PRELOAD=/usr/lib/libpm_cow.so, got ${LD_PRELOAD:-}" >&2
+    exit 1
+}
 
 source "$controlfolder/control.txt"
 [ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"
 get_controls
+
+case "$GPTOKEYB2" in
+    *"libinterpose.aarch64.so:/usr/lib/libpm_cow.so"*) ;;
+    *) echo "GPTOKEYB2 did not preserve LD_PRELOAD: $GPTOKEYB2" >&2; exit 1 ;;
+esac
 
 mkdir -p "$GAMEDIR/rt_mnt"
 mount "$controlfolder/libs/frt_3.5.2.squashfs" "$GAMEDIR/rt_mnt"
@@ -438,11 +876,104 @@ umount "$GAMEDIR/rt_mnt"
 
 [ "$(cat "$GAMEDIR/ro_file.txt")" = "unpriv-ro" ] || { echo "unpriv lowerdir unreadable" >&2; exit 1; }
 printf 'unpriv-overlay-write\n' > "$GAMEDIR/ro_file.txt"
+printf 'new-empty\n' > "$GAMEDIR/sub/deep/trunc_zero.bin"
 printf 'unpriv-created\n' > "$GAMEDIR/created.txt"
 printf 'unpriv-save\n' > "$GIZLET_SAVE_DIR/marker.txt"
+
+# Exercise C open(O_RDWR), fopen(a), freopen(r+), symlink preservation, >4 MiB & >32 MiB lowerdir.
+"$GAMEDIR/cow_probe" "$GAMEDIR"
+"$GAMEDIR/cow_probe" --concurrent "$GAMEDIR/sub/deep/concurrent_5m.bin"
+"$GAMEDIR/cow_probe" --fork-during-cow "$GAMEDIR"
+"$GAMEDIR/static_probe" "$GAMEDIR"
+grep -q "static-wrote!" "$GAMEDIR/static_cfg.ini" || {
+    echo "static binary write to lower config failed" >&2
+    exit 1
+}
+[ "$(stat -c %a "$GAMEDIR/sub/deep/static_nested.txt")" = "640" ] || {
+    echo "static binary SYS_fchmodat failed" >&2
+    exit 1
+}
+grep -q "static-append" "$GAMEDIR/sub/deep/static_nested.txt" || {
+    echo "static binary append failed" >&2
+    exit 1
+}
+[ "$(cat "$GAMEDIR/sub/deep/ro_fopen.txt")" = "fopen-init:appended" ] || {
+    echo "fopen(a) failed on lower file" >&2
+    exit 1
+}
+grep -q "freopen-ok" "$GAMEDIR/sub/deep/sym_target.txt" || {
+    echo "freopen(r+) symlink target update missing" >&2
+    exit 1
+}
+
+# Exercise chmod, truncate, touch (utimensat) on >4 MiB root-owned files.
+chmod 0640 "$GAMEDIR/sub/deep/big_chmod.bin"
+[ "$(stat -c %a "$GAMEDIR/sub/deep/big_chmod.bin")" = "640" ] || {
+    echo "chmod on 5 MiB lower file failed" >&2
+    exit 1
+}
+truncate -s 16 "$GAMEDIR/sub/deep/big_trunc.bin"
+[ "$(stat -c %s "$GAMEDIR/sub/deep/big_trunc.bin")" -eq 16 ] || {
+    echo "truncate on 5 MiB lower file failed" >&2
+    exit 1
+}
+[ "$(cat "$GAMEDIR/sub/deep/big_trunc.bin")" = "TRUNC-PREFIX-XYZ" ] || {
+    echo "truncate did not preserve file prefix" >&2
+    exit 1
+}
+touch -d "2025-01-01 00:00:00 UTC" "$GAMEDIR/sub/deep/big_utime.bin"
+
 pm_finish
 EOF
-chmod 0755 "$unpriv_port/unpriv_entry.sh"
+
+cat > "$unpriv_port/enospc_entry.sh" <<'EOF'
+#!/bin/bash
+set -eu
+target="$GAMEDIR/sub/deep/enospc_6m.bin"
+"$GAMEDIR/cow_probe" --expect-enospc "$target"
+if [ "$(stat -c %s "$target")" -ne $((6 * 1024 * 1024)) ]; then
+    echo "ENOSPC corrupted/truncated original asset size" >&2
+    exit 1
+fi
+head_bytes=$(dd if="$target" bs=1 count=11 2>/dev/null)
+[ "$head_bytes" = "ENOSPC-HEAD" ] || {
+    echo "ENOSPC corrupted asset header: $head_bytes" >&2
+    exit 1
+}
+tail_bytes=$(tail -c 18 "$target")
+[ "$tail_bytes" = "ENOSPC-TAIL-INTACT" ] || {
+    echo "ENOSPC corrupted asset tail: $tail_bytes" >&2
+    exit 1
+}
+if find "$GAMEDIR" -name '.pm-cow.*' | grep -q .; then
+    echo "stale .pm-cow temp file left after ENOSPC" >&2
+    exit 1
+fi
+EOF
+
+cat > "$unpriv_port/detached_helper.sh" <<'EOF'
+#!/bin/bash
+trap 'printf "detached-flushed-ok\n" > "$GIZLET_SAVE_DIR/detached_flushed"; exit 0' TERM
+touch "$GIZLET_SAVE_DIR/detached_ready"
+sleep 60 &
+wait $!
+EOF
+
+cat > "$unpriv_port/detached_entry.sh" <<'EOF'
+#!/bin/bash
+set -eu
+setsid "$GAMEDIR/detached_helper.sh" PM_DETACHED_SMOKE_MARKER </dev/null >/dev/null 2>&1 &
+
+tries=0
+while [ ! -e "$GIZLET_SAVE_DIR/detached_ready" ]; do
+    [ "$tries" -lt 100 ] || { echo "detached helper did not signal ready" >&2; exit 1; }
+    sleep 0.05
+    tries=$((tries + 1))
+done
+exit 0
+EOF
+
+chmod 0755 "$unpriv_port/unpriv_entry.sh" "$unpriv_port/enospc_entry.sh" "$unpriv_port/detached_helper.sh" "$unpriv_port/detached_entry.sh"
 chmod -R a+rX,a-w "$unpriv_port"
 
 broker_dir=$work/broker
@@ -450,10 +981,10 @@ mkdir -p "$broker_dir"
 chmod 0711 "$broker_dir"
 broker_sock=$broker_dir/test.sock
 
-python3 - "$broker_sock" "$mock_bin:$PATH" "$rt1" "$rootfs" "$runtimes_json" "$pkg/bin/pm" "$unpriv_port" "$unpriv_save" "$unpriv_save2" <<'PY'
+python3 - "$broker_sock" "$mock_bin:$PATH" "$rt1" "$rootfs" "$runtimes_json" "$pkg/bin/pm" "$unpriv_port" "$unpriv_save" "$unpriv_save2" "$tiny_save" "$unpriv_detached_save" <<'PY'
 import ctypes, os, signal, socket, subprocess, sys, time
 
-broker_sock, path_env, rt1, rootfs, rt_json, pm_bin, port_dir, save1, save2 = sys.argv[1:]
+broker_sock, path_env, rt1, rootfs, rt_json, pm_bin, port_dir, save1, save2, tiny_save, detached_save = sys.argv[1:]
 
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(broker_sock)
@@ -480,7 +1011,7 @@ base_env = {
     "GIZLET_BROKER": broker_sock,
 }
 
-# 4a: With GIZLET_RUNNER_ROOT set
+# 4a: With GIZLET_RUNNER_ROOT set (>4 MiB files, >32 MiB lowerdir, C+bash CoW ops)
 env1 = dict(base_env, GIZLET_RUNNER_ROOT=rootfs)
 res = subprocess.run(
     [pm_bin, "run", f"--dir={port_dir}", "--entry=unpriv_entry.sh", f"--save={save1}"],
@@ -498,6 +1029,23 @@ res2 = subprocess.run(
 )
 assert res2.returncode == 0, f"unpriv mounted-root run failed: {res2.returncode}"
 
+# 4c: ENOSPC on copy-up preserves 6 MiB lower asset completely intact and leaves zero temp files
+res3 = subprocess.run(
+    [pm_bin, "run", f"--dir={port_dir}", "--entry=enospc_entry.sh", f"--save={tiny_save}"],
+    env=env1,
+    preexec_fn=drop_privs,
+)
+assert res3.returncode == 0, f"unpriv ENOSPC atomicity check failed: {res3.returncode}"
+
+# 4d: Detached setsid() helper under forced rbind /proc fallback (own_proc=false) receives SIGTERM and flushes
+env4 = dict(env1, PM_TEST_FORCE_RBIND_PROC="1")
+res4 = subprocess.run(
+    [pm_bin, "run", f"--dir={port_dir}", "--entry=detached_entry.sh", f"--save={detached_save}"],
+    env=env4,
+    preexec_fn=drop_privs,
+)
+assert res4.returncode == 0, f"unpriv detached setsid run failed: {res4.returncode}"
+
 srv.close()
 PY
 
@@ -505,8 +1053,14 @@ PY
 [ ! -e "$unpriv_port/created.txt" ] || fail "unpriv OverlayFS leaked created file!"
 [ "$(cat "$unpriv_save/upper/ro_file.txt")" = "unpriv-overlay-write" ] || fail "unpriv upper missing modified file"
 [ "$(cat "$unpriv_save/upper/created.txt")" = "unpriv-created" ] || fail "unpriv upper missing created file"
+[ "$(stat -c %s "$unpriv_save/upper/sub/deep/big_rw.bin")" -eq $((6 * 1024 * 1024)) ] || fail "unpriv upper missing 6 MiB copied-up file"
 [ "$(cat "$unpriv_save/marker.txt")" = "unpriv-save" ] || fail "unpriv save marker missing"
 [ "$(cat "$unpriv_save2/upper/ro_file.txt")" = "unpriv-overlay-write" ] || fail "unpriv mounted-root upper missing modified file"
+[ ! -e "$tiny_save/upper/sub/deep/enospc_6m.bin" ] || fail "ENOSPC shadowed original lower asset in upperdir!"
+[ "$(cat "$unpriv_detached_save/detached_flushed")" = "detached-flushed-ok" ] || fail "detached setsid() helper did not flush on SIGTERM under rbind /proc!"
+if pgrep -f "PM_DETACHED_SMOKE_MARKER" >/dev/null 2>&1; then
+    fail "detached setsid() helper survived after pm exited"
+fi
 
 unpriv_save3=$work/unpriv_save3
 mkdir -p "$unpriv_save3"

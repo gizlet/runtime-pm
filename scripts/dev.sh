@@ -37,6 +37,7 @@ syntax_check() {
         scripts/smoke-test.sh \
         runtime/gptokeyb2.sh \
         runtime/gl4es.sh \
+        runtime/pm_cow.sh \
         runtime/runtime.sh \
         runtime/rt1.sh
     bash -n \

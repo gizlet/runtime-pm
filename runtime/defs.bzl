@@ -171,12 +171,42 @@ pm_gl4es = rule(
     },
 )
 
+def _pm_cow_impl(ctx):
+    out = ctx.outputs.out
+    krun_action(
+        ctx,
+        root_disk = ctx.file.root,
+        inputs = {
+            ctx.file._script: "pm_cow.sh",
+            ctx.file.src: "pm_cow.c",
+        },
+        outputs = [out],
+        command = ["/bin/sh", "/in/pm_cow.sh", out.basename],
+        env = _ENV,
+        cpus = 2,
+        mem = 2048,
+        mnemonic = "PmCow",
+        progress_message = "Building libpm_cow.so in build VM",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+pm_cow = rule(
+    implementation = _pm_cow_impl,
+    attrs = KRUN_ATTRS | {
+        "out": attr.output(mandatory = True),
+        "root": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
+        "src": attr.label(mandatory = True, allow_single_file = True),
+        "_script": attr.label(default = ":pm_cow.sh", allow_single_file = True),
+    },
+)
+
 def _pm_runtime_impl(ctx):
     out = ctx.outputs.out
     meta_out = ctx.outputs.meta_out
     inputs = {
         ctx.file._script: "runtime.sh",
         ctx.file.pm: "pm",
+        ctx.file.pm_cow: "libpm_cow.so",
         ctx.file.gptokeyb2: "gptokeyb2.tar.gz",
         ctx.file.gptokeyb2_license: "licenses/gptokeyb2-GPL-2.0.txt",
         ctx.file.gl4es: "gl4es.tar.gz",
@@ -212,6 +242,7 @@ pm_runtime = rule(
         "root": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
         "debs": attr.label(mandatory = True, allow_files = [".deb"]),
         "pm": attr.label(mandatory = True, allow_single_file = True),
+        "pm_cow": attr.label(mandatory = True, allow_single_file = True),
         "gptokeyb2": attr.label(mandatory = True, allow_single_file = True),
         "gptokeyb2_license": attr.label(mandatory = True, allow_single_file = True),
         "gl4es": attr.label(mandatory = True, allow_single_file = True),
