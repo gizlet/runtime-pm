@@ -28,6 +28,9 @@ cleanup() {
         rmdir /data/profiles 2>/dev/null || true
         rmdir /data 2>/dev/null || true
     fi
+    if [ -d "$work/tiny_save" ]; then
+        umount "$work/tiny_save" 2>/dev/null || true
+    fi
     rm -rf --one-file-system "$work"
 }
 trap cleanup EXIT
@@ -90,7 +93,7 @@ for req in \
     opt/tools/PortMaster/pm_platform_helper opt/tools/PortMaster/pm_finish \
     opt/tools/PortMaster/pm_message opt/tools/PortMaster/harbourmaster \
     opt/tools/PortMaster/gptokeyb2 opt/tools/PortMaster/libinterpose.aarch64.so \
-    usr/lib/gl4es/libGL.so.1; do
+    usr/lib/gl4es/libGL.so.1 usr/lib/libpm_cow.so; do
     [ -e "$rootfs/$req" ] || fail "missing $req in runtime.sqfs"
 done
 
@@ -140,6 +143,7 @@ for elf in \
     "$rootfs/opt/tools/PortMaster/gptokeyb2" \
     "$rootfs/opt/tools/PortMaster/libinterpose.aarch64.so" \
     "$rootfs/usr/lib/gl4es/libGL.so.1" \
+    "$rootfs/usr/lib/libpm_cow.so" \
     "$rt1/lib/libSDL2-2.0.so.0" \
     "$rt1/lib/libSDL3.so.0"; do
     out=$("$rt1/lib/ld-linux-aarch64.so.1" --library-path "$lib_path" --list "$elf" 2>&1) || {
@@ -399,18 +403,158 @@ fi
 [ "$(cat /data/profiles/.pm_smoke_keep)" = "keep-me" ] || fail "cleanup touched /data/profiles!"
 [ -c /dev/null ] || fail "cleanup affected /dev!"
 
-step "Smoke test unprivileged pm run (UID 20000, NoNewPrivs=1, CLONE_NEWUSER, userxattr OverlayFS, GIZLET_BROKER)"
+step "Smoke test unprivileged pm run (UID 20000, NoNewPrivs=1, CLONE_NEWUSER, libpm_cow.so, ENOSPC, setsid cleanup)"
 chmod 0755 "$work"
 chmod -R a+rX "$rt1" "$rootfs" "$port" "$frt" "$mock_bin" "$pkg"
 unpriv_save=$work/unpriv_save
 unpriv_save2=$work/unpriv_save2
-mkdir -p "$unpriv_save" "$unpriv_save2"
-chown 20000:20000 "$unpriv_save" "$unpriv_save2"
-chmod 0700 "$unpriv_save" "$unpriv_save2"
+unpriv_detached_save=$work/unpriv_detached_save
+tiny_save=$work/tiny_save
+mkdir -p "$unpriv_save" "$unpriv_save2" "$unpriv_detached_save" "$tiny_save"
+chown 20000:20000 "$unpriv_save" "$unpriv_save2" "$unpriv_detached_save"
+chmod 0700 "$unpriv_save" "$unpriv_save2" "$unpriv_detached_save"
+mount -t tmpfs -o mode=0700,uid=20000,gid=20000,size=1m tmpfs "$tiny_save"
 
 unpriv_port=$work/unpriv_port
-mkdir -p "$unpriv_port"
+mkdir -p "$unpriv_port/sub/deep" "$unpriv_port/bulk"
 printf 'unpriv-ro\n' > "$unpriv_port/ro_file.txt"
+printf 'fopen-init:' > "$unpriv_port/sub/deep/ro_fopen.txt"
+printf 'sym-init\n' > "$unpriv_port/sub/deep/sym_target.txt"
+ln -sf sym_target.txt "$unpriv_port/sub/deep/sym_link"
+ln -sf /etc/hosts "$unpriv_port/sub/deep/escape_link"
+printf 'zero-trunc-initial-data\n' > "$unpriv_port/sub/deep/trunc_zero.bin"
+
+python3 - "$unpriv_port" <<'PY'
+import pathlib, sys
+
+base = pathlib.Path(sys.argv[1])
+deep = base / "sub" / "deep"
+
+# > 4 MiB root-owned assets (plus 32 MiB filler = > 50 MiB total lowerdir).
+def make_marked(path: pathlib.Path, size: int, head: bytes, tail: bytes):
+    with path.open("wb") as f:
+        f.write(head)
+        fill_len = size - len(head) - len(tail)
+        chunk = b"PM-ASSET-" * 128
+        while fill_len > 0:
+            part = chunk[:min(len(chunk), fill_len)]
+            f.write(part)
+            fill_len -= len(part)
+        f.write(tail)
+
+make_marked(deep / "big_rw.bin", 6 * 1024 * 1024, b"BIG-START-012345", b"BIG-TAIL-6789ABC")
+make_marked(deep / "big_chmod.bin", 5 * 1024 * 1024, b"CHMOD-HEAD", b"CHMOD-TAIL")
+make_marked(deep / "big_trunc.bin", 5 * 1024 * 1024, b"TRUNC-PREFIX-XYZ", b"TRUNC-TAIL")
+make_marked(deep / "big_utime.bin", 5 * 1024 * 1024, b"UTIME-HEAD", b"UTIME-TAIL")
+make_marked(deep / "enospc_6m.bin", 6 * 1024 * 1024, b"ENOSPC-HEAD", b"ENOSPC-TAIL-INTACT")
+
+with (base / "bulk" / "filler_32m.bin").open("wb") as f:
+    f.truncate(32 * 1024 * 1024)
+PY
+
+cat > "$work/cow_probe.c" <<'EOF'
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static void die(const char *msg) {
+    perror(msg);
+    exit(1);
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3 && strcmp(argv[1], "--expect-enospc") == 0) {
+        const char *p = argv[2];
+        errno = 0;
+        int fd = open(p, O_RDWR);
+        if (fd >= 0) {
+            fprintf(stderr, "expected ENOSPC opening %s, unexpectedly succeeded\n", p);
+            close(fd);
+            return 1;
+        }
+        if (errno != ENOSPC) {
+            fprintf(stderr, "expected errno=ENOSPC (%d), got %d (%s)\n", ENOSPC, errno, strerror(errno));
+            return 1;
+        }
+        return 0;
+    }
+
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s <gamedir>\n", argv[0]);
+        return 2;
+    }
+    const char *gd = argv[1];
+    char path[1024];
+
+    /* 1. In-place O_RDWR patch on 6 MiB file preserves header, tail, and size. */
+    snprintf(path, sizeof(path), "%s/sub/deep/big_rw.bin", gd);
+    int fd = open(path, O_RDWR);
+    if (fd < 0) die("open big_rw.bin O_RDWR");
+    if (lseek(fd, 16, SEEK_SET) != 16) die("lseek 16");
+    if (write(fd, "PATCHED-IN-PLACE", 16) != 16) die("write patch");
+    close(fd);
+
+    fd = open(path, O_RDONLY);
+    if (fd < 0) die("reopen big_rw.bin");
+    struct stat st;
+    if (fstat(fd, &st) != 0) die("fstat big_rw.bin");
+    if (st.st_size != 6LL * 1024 * 1024) {
+        fprintf(stderr, "bad big_rw.bin size: %lld\n", (long long)st.st_size);
+        return 1;
+    }
+    char buf[32];
+    if (read(fd, buf, 32) != 32) die("read head");
+    if (memcmp(buf, "BIG-START-012345PATCHED-IN-PLACE", 32) != 0) {
+        fprintf(stderr, "header/patch mismatch\n");
+        return 1;
+    }
+    if (lseek(fd, st.st_size - 16, SEEK_SET) < 0) die("lseek tail");
+    if (read(fd, buf, 16) != 16) die("read tail");
+    if (memcmp(buf, "BIG-TAIL-6789ABC", 16) != 0) {
+        fprintf(stderr, "tail mismatch after O_RDWR copy-up\n");
+        return 1;
+    }
+    close(fd);
+
+    /* 2. fopen("a") appends without losing existing content. */
+    snprintf(path, sizeof(path), "%s/sub/deep/ro_fopen.txt", gd);
+    FILE *fp = fopen(path, "a");
+    if (!fp) die("fopen a");
+    if (fputs("appended", fp) < 0 || fclose(fp) != 0) die("fputs/fclose");
+
+    /* 3. freopen("r+") through symlink copies up target without clobbering symlink. */
+    snprintf(path, sizeof(path), "%s/sub/deep/sym_link", gd);
+    FILE *seed = fopen("/dev/null", "r");
+    if (!seed) die("fopen /dev/null");
+    FILE *rfp = freopen(path, "r+", seed);
+    if (!rfp) die("freopen sym_link r+");
+    if (fseek(rfp, 0, SEEK_END) != 0) die("fseek");
+    if (fputs("freopen-ok\n", rfp) < 0 || fclose(rfp) != 0) die("fputs freopen");
+    if (lstat(path, &st) != 0 || !S_ISLNK(st.st_mode)) {
+        fprintf(stderr, "sym_link ceased to be a symlink!\n");
+        return 1;
+    }
+
+    /* 4. Symlink escaping /pm/ports/ must NOT be copied up or opened RW. */
+    snprintf(path, sizeof(path), "%s/sub/deep/escape_link", gd);
+    int efd = open(path, O_WRONLY);
+    if (efd >= 0) {
+        fprintf(stderr, "escape_link unexpectedly opened O_WRONLY\n");
+        close(efd);
+        return 1;
+    }
+    return 0;
+}
+EOF
+gcc -std=gnu11 -O2 -D_FORTIFY_SOURCE=2 "$work/cow_probe.c" -o "$unpriv_port/cow_probe"
+chmod 0755 "$unpriv_port/cow_probe"
+
 cat > "$unpriv_port/unpriv_entry.sh" <<'EOF'
 #!/bin/bash
 set -eu
@@ -426,10 +570,19 @@ grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status || {
 }
 [ -n "${GIZLET_BROKER:-}" ] || { echo "GIZLET_BROKER was stripped" >&2; exit 1; }
 [ -S "$GIZLET_BROKER" ] || { echo "GIZLET_BROKER is not a socket inside container: $GIZLET_BROKER" >&2; exit 1; }
+[ "${LD_PRELOAD:-}" = "/usr/lib/libpm_cow.so" ] || {
+    echo "expected LD_PRELOAD=/usr/lib/libpm_cow.so, got ${LD_PRELOAD:-}" >&2
+    exit 1
+}
 
 source "$controlfolder/control.txt"
 [ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"
 get_controls
+
+case "$GPTOKEYB2" in
+    *"libinterpose.aarch64.so:/usr/lib/libpm_cow.so"*) ;;
+    *) echo "GPTOKEYB2 did not preserve LD_PRELOAD: $GPTOKEYB2" >&2; exit 1 ;;
+esac
 
 mkdir -p "$GAMEDIR/rt_mnt"
 mount "$controlfolder/libs/frt_3.5.2.squashfs" "$GAMEDIR/rt_mnt"
@@ -438,11 +591,89 @@ umount "$GAMEDIR/rt_mnt"
 
 [ "$(cat "$GAMEDIR/ro_file.txt")" = "unpriv-ro" ] || { echo "unpriv lowerdir unreadable" >&2; exit 1; }
 printf 'unpriv-overlay-write\n' > "$GAMEDIR/ro_file.txt"
+printf 'new-empty\n' > "$GAMEDIR/sub/deep/trunc_zero.bin"
 printf 'unpriv-created\n' > "$GAMEDIR/created.txt"
 printf 'unpriv-save\n' > "$GIZLET_SAVE_DIR/marker.txt"
+
+# Exercise C open(O_RDWR), fopen(a), freopen(r+), symlink preservation, >4 MiB & >32 MiB lowerdir.
+"$GAMEDIR/cow_probe" "$GAMEDIR"
+[ "$(cat "$GAMEDIR/sub/deep/ro_fopen.txt")" = "fopen-init:appended" ] || {
+    echo "fopen(a) failed on lower file" >&2
+    exit 1
+}
+grep -q "freopen-ok" "$GAMEDIR/sub/deep/sym_target.txt" || {
+    echo "freopen(r+) symlink target update missing" >&2
+    exit 1
+}
+
+# Exercise chmod, truncate, touch (utimensat) on >4 MiB root-owned files.
+chmod 0640 "$GAMEDIR/sub/deep/big_chmod.bin"
+[ "$(stat -c %a "$GAMEDIR/sub/deep/big_chmod.bin")" = "640" ] || {
+    echo "chmod on 5 MiB lower file failed" >&2
+    exit 1
+}
+truncate -s 16 "$GAMEDIR/sub/deep/big_trunc.bin"
+[ "$(stat -c %s "$GAMEDIR/sub/deep/big_trunc.bin")" -eq 16 ] || {
+    echo "truncate on 5 MiB lower file failed" >&2
+    exit 1
+}
+[ "$(cat "$GAMEDIR/sub/deep/big_trunc.bin")" = "TRUNC-PREFIX-XYZ" ] || {
+    echo "truncate did not preserve file prefix" >&2
+    exit 1
+}
+touch -d "2025-01-01 00:00:00 UTC" "$GAMEDIR/sub/deep/big_utime.bin"
+
 pm_finish
 EOF
-chmod 0755 "$unpriv_port/unpriv_entry.sh"
+
+cat > "$unpriv_port/enospc_entry.sh" <<'EOF'
+#!/bin/bash
+set -eu
+target="$GAMEDIR/sub/deep/enospc_6m.bin"
+"$GAMEDIR/cow_probe" --expect-enospc "$target"
+if [ "$(stat -c %s "$target")" -ne $((6 * 1024 * 1024)) ]; then
+    echo "ENOSPC corrupted/truncated original asset size" >&2
+    exit 1
+fi
+head_bytes=$(dd if="$target" bs=1 count=11 2>/dev/null)
+[ "$head_bytes" = "ENOSPC-HEAD" ] || {
+    echo "ENOSPC corrupted asset header: $head_bytes" >&2
+    exit 1
+}
+tail_bytes=$(tail -c 18 "$target")
+[ "$tail_bytes" = "ENOSPC-TAIL-INTACT" ] || {
+    echo "ENOSPC corrupted asset tail: $tail_bytes" >&2
+    exit 1
+}
+if find "$GAMEDIR" -name '.pm-cow.*' | grep -q .; then
+    echo "stale .pm-cow temp file left after ENOSPC" >&2
+    exit 1
+fi
+EOF
+
+cat > "$unpriv_port/detached_helper.sh" <<'EOF'
+#!/bin/bash
+trap 'printf "detached-flushed-ok\n" > "$GIZLET_SAVE_DIR/detached_flushed"; exit 0' TERM
+touch "$GIZLET_SAVE_DIR/detached_ready"
+sleep 60 &
+wait $!
+EOF
+
+cat > "$unpriv_port/detached_entry.sh" <<'EOF'
+#!/bin/bash
+set -eu
+setsid "$GAMEDIR/detached_helper.sh" PM_DETACHED_SMOKE_MARKER </dev/null >/dev/null 2>&1 &
+
+tries=0
+while [ ! -e "$GIZLET_SAVE_DIR/detached_ready" ]; do
+    [ "$tries" -lt 100 ] || { echo "detached helper did not signal ready" >&2; exit 1; }
+    sleep 0.05
+    tries=$((tries + 1))
+done
+exit 0
+EOF
+
+chmod 0755 "$unpriv_port/unpriv_entry.sh" "$unpriv_port/enospc_entry.sh" "$unpriv_port/detached_helper.sh" "$unpriv_port/detached_entry.sh"
 chmod -R a+rX,a-w "$unpriv_port"
 
 broker_dir=$work/broker
@@ -450,10 +681,10 @@ mkdir -p "$broker_dir"
 chmod 0711 "$broker_dir"
 broker_sock=$broker_dir/test.sock
 
-python3 - "$broker_sock" "$mock_bin:$PATH" "$rt1" "$rootfs" "$runtimes_json" "$pkg/bin/pm" "$unpriv_port" "$unpriv_save" "$unpriv_save2" <<'PY'
+python3 - "$broker_sock" "$mock_bin:$PATH" "$rt1" "$rootfs" "$runtimes_json" "$pkg/bin/pm" "$unpriv_port" "$unpriv_save" "$unpriv_save2" "$tiny_save" "$unpriv_detached_save" <<'PY'
 import ctypes, os, signal, socket, subprocess, sys, time
 
-broker_sock, path_env, rt1, rootfs, rt_json, pm_bin, port_dir, save1, save2 = sys.argv[1:]
+broker_sock, path_env, rt1, rootfs, rt_json, pm_bin, port_dir, save1, save2, tiny_save, detached_save = sys.argv[1:]
 
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(broker_sock)
@@ -480,7 +711,7 @@ base_env = {
     "GIZLET_BROKER": broker_sock,
 }
 
-# 4a: With GIZLET_RUNNER_ROOT set
+# 4a: With GIZLET_RUNNER_ROOT set (>4 MiB files, >32 MiB lowerdir, C+bash CoW ops)
 env1 = dict(base_env, GIZLET_RUNNER_ROOT=rootfs)
 res = subprocess.run(
     [pm_bin, "run", f"--dir={port_dir}", "--entry=unpriv_entry.sh", f"--save={save1}"],
@@ -498,6 +729,23 @@ res2 = subprocess.run(
 )
 assert res2.returncode == 0, f"unpriv mounted-root run failed: {res2.returncode}"
 
+# 4c: ENOSPC on copy-up preserves 6 MiB lower asset completely intact and leaves zero temp files
+res3 = subprocess.run(
+    [pm_bin, "run", f"--dir={port_dir}", "--entry=enospc_entry.sh", f"--save={tiny_save}"],
+    env=env1,
+    preexec_fn=drop_privs,
+)
+assert res3.returncode == 0, f"unpriv ENOSPC atomicity check failed: {res3.returncode}"
+
+# 4d: Detached setsid() helper under forced rbind /proc fallback (own_proc=false) receives SIGTERM and flushes
+env4 = dict(env1, PM_TEST_FORCE_RBIND_PROC="1")
+res4 = subprocess.run(
+    [pm_bin, "run", f"--dir={port_dir}", "--entry=detached_entry.sh", f"--save={detached_save}"],
+    env=env4,
+    preexec_fn=drop_privs,
+)
+assert res4.returncode == 0, f"unpriv detached setsid run failed: {res4.returncode}"
+
 srv.close()
 PY
 
@@ -505,8 +753,14 @@ PY
 [ ! -e "$unpriv_port/created.txt" ] || fail "unpriv OverlayFS leaked created file!"
 [ "$(cat "$unpriv_save/upper/ro_file.txt")" = "unpriv-overlay-write" ] || fail "unpriv upper missing modified file"
 [ "$(cat "$unpriv_save/upper/created.txt")" = "unpriv-created" ] || fail "unpriv upper missing created file"
+[ "$(stat -c %s "$unpriv_save/upper/sub/deep/big_rw.bin")" -eq $((6 * 1024 * 1024)) ] || fail "unpriv upper missing 6 MiB copied-up file"
 [ "$(cat "$unpriv_save/marker.txt")" = "unpriv-save" ] || fail "unpriv save marker missing"
 [ "$(cat "$unpriv_save2/upper/ro_file.txt")" = "unpriv-overlay-write" ] || fail "unpriv mounted-root upper missing modified file"
+[ ! -e "$tiny_save/upper/sub/deep/enospc_6m.bin" ] || fail "ENOSPC shadowed original lower asset in upperdir!"
+[ "$(cat "$unpriv_detached_save/detached_flushed")" = "detached-flushed-ok" ] || fail "detached setsid() helper did not flush on SIGTERM under rbind /proc!"
+if pgrep -f "PM_DETACHED_SMOKE_MARKER" >/dev/null 2>&1; then
+    fail "detached setsid() helper survived after pm exited"
+fi
 
 unpriv_save3=$work/unpriv_save3
 mkdir -p "$unpriv_save3"

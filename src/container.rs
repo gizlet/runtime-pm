@@ -17,7 +17,7 @@ mod linux {
     use crate::runtime::{
         build_container_env, build_overlay_options, collect_mount_subtree, container_entry,
         container_gamedir, format_id_map, is_image_mount_name, is_initial_uid_map, VfsMountFlags,
-        CONTAINER_PM_LIBS_DIR, CONTAINER_RUNTIMES_DIR, CONTAINER_RUNTIME_1,
+        CONTAINER_COW_PRELOAD, CONTAINER_PM_LIBS_DIR, CONTAINER_RUNTIMES_DIR, CONTAINER_RUNTIME_1,
     };
     use std::ffi::CString;
     use std::fs::{self, File};
@@ -29,9 +29,6 @@ mod linux {
     use std::time::{Duration, Instant};
 
     const MS_NOSYMFOLLOW_FLAG: libc::c_ulong = 256;
-    const USERNS_LOWER_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
-    const USERNS_LOWER_MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
-    const USERNS_LOWER_MAX_FILES: usize = 16_384;
 
     struct SignalMonitor {
         sfd: libc::c_int,
@@ -509,64 +506,43 @@ mod linux {
         Ok(())
     }
 
-    /// Mirrors directories, symlinks, and small regular files from `src_root` into a
-    /// userns-owned `tmpfs` lower layer (`dst_root`), stacked above `src_root` in OverlayFS.
-    /// This lets unprivileged `CAP_DAC_OVERRIDE` trigger native OverlayFS copy-up into
-    /// `upperdir` on `root:root 0644` package files and subdirs without copying huge assets.
-    fn stage_userns_lower_layer(src_root: &Path, dst_root: &Path) -> Result<(), String> {
-        let mut dir_stack = vec![PathBuf::new()];
-        let mut small_files: Vec<(PathBuf, u64, u32)> = Vec::new();
-        let mut entries_seen: usize = 0;
+    /// Mirrors the full directory hierarchy from `src_root` into a userns-owned
+    /// `tmpfs` lower layer (`dst_root`), stacked above `src_root` in OverlayFS.
+    /// Every directory inode is owned by container `0:0` (`u+rwx`) with zero
+    /// entry/depth/size limits, enabling kernel file creation, unlink, rename,
+    /// and lazy `libpm_cow.so` copy-up across the entire `$GAMEDIR` tree.
+    fn stage_userns_lower_dirs(src_root: &Path, dst_root: &Path) -> Result<(), String> {
+        let root_meta = fs::symlink_metadata(src_root)
+            .map_err(|e| format!("stat {}: {e}", src_root.display()))?;
+        let root_mode = (root_meta.permissions().mode() | 0o700) & 0o0777;
+        fs::set_permissions(dst_root, fs::Permissions::from_mode(root_mode))
+            .map_err(|e| format!("chmod {}: {e}", dst_root.display()))?;
 
+        let mut dir_stack = vec![PathBuf::new()];
         while let Some(rel_dir) = dir_stack.pop() {
             let src_dir = if rel_dir.as_os_str().is_empty() {
                 src_root.to_path_buf()
             } else {
                 src_root.join(&rel_dir)
             };
-            let Ok(read_dir) = fs::read_dir(&src_dir) else {
-                continue;
-            };
-            for entry in read_dir.flatten() {
-                if entries_seen >= USERNS_LOWER_MAX_FILES {
-                    break;
-                }
-                entries_seen += 1;
+            let read_dir = fs::read_dir(&src_dir)
+                .map_err(|e| format!("read_dir {}: {e}", src_dir.display()))?;
+            for entry_res in read_dir {
+                let entry =
+                    entry_res.map_err(|e| format!("read_dir entry {}: {e}", src_dir.display()))?;
                 let rel_path = rel_dir.join(entry.file_name());
                 let src_path = entry.path();
-                let Ok(meta) = fs::symlink_metadata(&src_path) else {
-                    continue;
-                };
-                let ft = meta.file_type();
-                let dst_path = dst_root.join(&rel_path);
-                if ft.is_dir() {
-                    fs::create_dir_all(&dst_path)
+                let meta = fs::symlink_metadata(&src_path)
+                    .map_err(|e| format!("stat {}: {e}", src_path.display()))?;
+                if meta.file_type().is_dir() {
+                    let dst_path = dst_root.join(&rel_path);
+                    fs::create_dir(&dst_path)
                         .map_err(|e| format!("mkdir {}: {e}", dst_path.display()))?;
-                    let mode = (meta.permissions().mode() | 0o700) & 0o7777;
-                    let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode));
+                    let mode = (meta.permissions().mode() | 0o700) & 0o0777;
+                    fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode))
+                        .map_err(|e| format!("chmod {}: {e}", dst_path.display()))?;
                     dir_stack.push(rel_path);
-                } else if ft.is_symlink() {
-                    if let Ok(link_target) = fs::read_link(&src_path) {
-                        let _ = std::os::unix::fs::symlink(link_target, &dst_path);
-                    }
-                } else if ft.is_file() && meta.len() <= USERNS_LOWER_MAX_FILE_BYTES {
-                    small_files.push((rel_path, meta.len(), meta.permissions().mode()));
                 }
-            }
-        }
-
-        small_files.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        let mut total_copied: u64 = 0;
-        for (rel_path, len, src_mode) in small_files {
-            if total_copied.saturating_add(len) > USERNS_LOWER_MAX_TOTAL_BYTES {
-                break;
-            }
-            let src_path = src_root.join(&rel_path);
-            let dst_path = dst_root.join(&rel_path);
-            if fs::copy(&src_path, &dst_path).is_ok() {
-                let mode = if src_mode & 0o111 != 0 { 0o755 } else { 0o644 };
-                let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode));
-                total_copied = total_copied.saturating_add(len);
             }
         }
         Ok(())
@@ -667,23 +643,6 @@ mod linux {
         Ok(())
     }
 
-    fn list_namespace_pids() -> Vec<libc::pid_t> {
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return Vec::new();
-        };
-        let mut pids = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(s) = name.to_str() else { continue };
-            if let Ok(pid) = s.parse::<libc::pid_t>() {
-                if pid > 1 {
-                    pids.push(pid);
-                }
-            }
-        }
-        pids
-    }
-
     fn reap_zombies_and_check_empty() -> bool {
         loop {
             let mut status: libc::c_int = 0;
@@ -702,36 +661,36 @@ mod linux {
         }
     }
 
-    fn terminate_namespace_tree(payload_pid: libc::pid_t, own_proc: bool) {
+    fn signal_namespace_processes(payload_pid: libc::pid_t, sig: libc::c_int) {
         if payload_pid > 1 {
-            let _ = unsafe { libc::kill(-payload_pid, libc::SIGTERM) };
+            let _ = unsafe { libc::kill(-payload_pid, sig) };
         }
-        if own_proc {
-            for pid in list_namespace_pids() {
-                let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
-            }
+        // Inside our private CLONE_NEWPID namespace we are PID 1, so kill(-1, sig)
+        // signals every descendant in the namespace (including setsid() helpers)
+        // without relying on /proc enumeration.
+        if unsafe { libc::getpid() } == 1 {
+            let _ = unsafe { libc::kill(-1, sig) };
         }
+    }
+
+    fn terminate_namespace_tree(payload_pid: libc::pid_t) {
+        signal_namespace_processes(payload_pid, libc::SIGTERM);
 
         let deadline = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < deadline {
-            let no_children = reap_zombies_and_check_empty();
-            if own_proc {
-                if list_namespace_pids().is_empty() {
-                    return;
-                }
-            } else if no_children {
+            if reap_zombies_and_check_empty() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(25));
         }
 
-        if payload_pid > 1 {
-            let _ = unsafe { libc::kill(-payload_pid, libc::SIGKILL) };
-        }
-        if own_proc {
-            for pid in list_namespace_pids() {
-                let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
+        signal_namespace_processes(payload_pid, libc::SIGKILL);
+        let reap_deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < reap_deadline {
+            if reap_zombies_and_check_empty() {
+                return;
             }
+            std::thread::sleep(Duration::from_millis(10));
         }
         let _ = reap_zombies_and_check_empty();
     }
@@ -750,12 +709,13 @@ mod linux {
         cfg: &RunConfig,
         has_fonts: bool,
         has_input_config: bool,
+        cow_preload: bool,
         signals: &SignalMonitor,
     ) -> ! {
         signals.restore_in_child();
         let gamedir = container_gamedir(&cfg.game_name);
         let entry_path = container_entry(&cfg.game_name, &cfg.entry);
-        let env_map = build_container_env(cfg, has_fonts, has_input_config);
+        let env_map = build_container_env(cfg, has_fonts, has_input_config, cow_preload);
 
         if let Ok(gamedir_c) = cstr_str(&gamedir) {
             let _ = unsafe { libc::chdir(gamedir_c.as_ptr()) };
@@ -820,9 +780,12 @@ mod linux {
         in_userns: bool,
     }
 
-    fn mount_proc(proc_target: &Path, in_userns: bool) -> Result<bool, String> {
+    fn mount_proc(proc_target: &Path, in_userns: bool) -> Result<(), String> {
         fs::create_dir_all(proc_target)
             .map_err(|e| format!("mkdir {}: {e}", proc_target.display()))?;
+        if in_userns && std::env::var_os("PM_TEST_FORCE_RBIND_PROC").is_some_and(|v| v == "1") {
+            return mount_bind_path(Path::new("/proc"), proc_target, true);
+        }
         match mount_call_io(
             Some("proc"),
             proc_target,
@@ -830,10 +793,9 @@ mod linux {
             libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
             None,
         ) {
-            Ok(()) => Ok(true),
+            Ok(()) => Ok(()),
             Err(err) if in_userns && err.is_permission() => {
-                mount_bind_path(Path::new("/proc"), proc_target, true)?;
-                Ok(false)
+                mount_bind_path(Path::new("/proc"), proc_target, true)
             }
             Err(err) => Err(err.into_string()),
         }
@@ -931,7 +893,7 @@ mod linux {
             )?;
         }
 
-        let own_proc = mount_proc(&staging_root.join("proc"), in_userns)?;
+        mount_proc(&staging_root.join("proc"), in_userns)?;
         mount_sys(&staging_root.join("sys"), in_userns)?;
 
         bind_optional_dir(
@@ -1117,18 +1079,18 @@ mod linux {
             let session_dir = staging_root
                 .parent()
                 .ok_or_else(|| "staging_root lacks session parent".to_string())?;
-            let lower_rw = session_dir.join("lower-rw");
-            fs::create_dir_all(&lower_rw)
-                .map_err(|e| format!("mkdir {}: {e}", lower_rw.display()))?;
+            let lower_dirs = session_dir.join("lower-dirs");
+            fs::create_dir_all(&lower_dirs)
+                .map_err(|e| format!("mkdir {}: {e}", lower_dirs.display()))?;
             mount_call(
                 Some("tmpfs"),
-                &lower_rw,
+                &lower_dirs,
                 Some("tmpfs"),
                 libc::MS_NOSUID | libc::MS_NODEV,
                 Some("mode=0755,size=64m"),
             )?;
-            stage_userns_lower_layer(&cfg.dir, &lower_rw)?;
-            build_overlay_options(&[&lower_rw, &cfg.dir], &upper, &work, true)?
+            stage_userns_lower_dirs(&cfg.dir, &lower_dirs)?;
+            build_overlay_options(&[&lower_dirs, &cfg.dir], &upper, &work, true)?
         } else {
             build_overlay_options(&[&cfg.dir], &upper, &work, false)?
         };
@@ -1176,6 +1138,10 @@ mod linux {
         mount_bind_path(&home_dir, &home_target, false)?;
 
         let has_fonts = runtime_1.join("share/fonts").is_dir();
+        let cow_preload = in_userns
+            && staging_root
+                .join(CONTAINER_COW_PRELOAD.trim_start_matches('/'))
+                .is_file();
 
         pivot_into_root(staging_root)?;
 
@@ -1193,7 +1159,7 @@ mod linux {
             return Err(format!("fork payload: {}", io::Error::last_os_error()));
         }
         if payload_pid == 0 {
-            exec_payload(cfg, has_fonts, has_input_config, signals);
+            exec_payload(cfg, has_fonts, has_input_config, cow_preload, signals);
         }
         let _ = unsafe { libc::setpgid(payload_pid, payload_pid) };
 
@@ -1206,13 +1172,13 @@ mod linux {
                 }
                 if waited == payload_pid {
                     let code = wait_status_to_code(status);
-                    terminate_namespace_tree(payload_pid, own_proc);
+                    terminate_namespace_tree(payload_pid);
                     return Ok(code);
                 }
             }
             if let Some(sig) = signals.wait_event(-1)? {
                 if sig == libc::SIGTERM || sig == libc::SIGINT {
-                    terminate_namespace_tree(payload_pid, own_proc);
+                    terminate_namespace_tree(payload_pid);
                     return Ok(128 + sig);
                 }
             }
@@ -1496,6 +1462,40 @@ mod linux {
             assert!(!chosen.starts_with(&save));
             assert!(!chosen.starts_with(&port));
 
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn lower_dir_mirroring_preserves_full_tree_without_copying_files() {
+            let root = std::env::temp_dir().join(format!("pm-dirs-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let src = root.join("src");
+            let dst = root.join("dst");
+            let deep = src.join("a/b/c/d/e");
+            fs::create_dir_all(&deep).unwrap();
+            fs::create_dir_all(&dst).unwrap();
+            fs::write(deep.join("asset.bin"), b"asset-data").unwrap();
+            std::os::unix::fs::symlink("asset.bin", deep.join("asset_link")).unwrap();
+            fs::set_permissions(&deep, fs::Permissions::from_mode(0o555)).unwrap();
+
+            stage_userns_lower_dirs(&src, &dst).unwrap();
+            assert!(dst.join("a/b/c/d/e").is_dir());
+            assert_eq!(
+                fs::metadata(dst.join("a/b/c/d/e"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+            assert!(!dst.join("a/b/c/d/e/asset.bin").exists());
+            assert!(dst.join("a/b/c/d/e/asset_link").symlink_metadata().is_err());
+
+            // Missing source directory must propagate an explicit error.
+            let missing_err = stage_userns_lower_dirs(&root.join("missing"), &dst);
+            assert!(missing_err.is_err());
+
+            fs::set_permissions(&deep, fs::Permissions::from_mode(0o755)).unwrap();
             let _ = fs::remove_dir_all(&root);
         }
     }

@@ -24,7 +24,7 @@ export SDLDBUSERFILE="${HOME:-/home/pm}/.config/SDL-GameControllerDB/gamecontrol
 [ -f "$controlfolder/mod_GizletOS.txt" ] && source "$controlfolder/mod_GizletOS.txt"
 
 export GPTOKEYB="$controlfolder/gptokeyb2"
-export GPTOKEYB2="env LD_PRELOAD=$controlfolder/libinterpose.${DEVICE_ARCH}.so $controlfolder/gptokeyb2"
+export GPTOKEYB2="env LD_PRELOAD=$controlfolder/libinterpose.${DEVICE_ARCH}.so${LD_PRELOAD:+:$LD_PRELOAD} $controlfolder/gptokeyb2"
 
 get_controls() {
     export ANALOGSTICKS="${ANALOGSTICKS:-2}"

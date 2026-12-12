@@ -77,8 +77,9 @@ rm -rf "$runtime/usr/lib/aarch64-linux-gnu/dri" "$runtime/usr/lib/aarch64-linux-
 rm -rf "$runtime/lib" "$runtime/lib64"
 mkdir -p "$runtime/lib"
 
-# Install compiled tools, $controlfolder compatibility suite, and mount shim.
+# Install compiled tools, libpm_cow preload helper, $controlfolder compatibility suite, and mount shim.
 install -D -m 0755 /in/pm "$runtime/usr/bin/pm"
+install -D -m 0755 /in/libpm_cow.so "$runtime/usr/lib/libpm_cow.so"
 pm_dir="$runtime/opt/tools/PortMaster"
 mkdir -p "$pm_dir/libs" "$pm_dir/libs.aarch64" "$pm_dir/resources"
 cp -a /in/overlay/opt/tools/PortMaster/. "$pm_dir/"

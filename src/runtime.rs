@@ -11,6 +11,7 @@ pub const CONTAINER_RUNTIMES_DIR: &str = "/run/pm/runtimes";
 pub const CONTAINER_PM_LIBS_DIR: &str = "/opt/tools/PortMaster/libs";
 pub const CONTAINER_SAVE_DIR: &str = "/pm/save";
 pub const CONTAINER_HOME_DIR: &str = "/home/pm";
+pub const CONTAINER_COW_PRELOAD: &str = "/usr/lib/libpm_cow.so";
 
 /// Host VFS mount attributes parsed from `/proc/self/mountinfo`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -107,6 +108,7 @@ pub fn build_container_env(
     cfg: &RunConfig,
     has_fonts: bool,
     has_input_config: bool,
+    cow_preload: bool,
 ) -> BTreeMap<String, String> {
     let gamedir = container_gamedir(&cfg.game_name);
     let mut env = BTreeMap::new();
@@ -190,6 +192,9 @@ pub fn build_container_env(
             "GIZLET_INPUT_CONFIG".into(),
             "/run/pm/gizlet-input-config.json".into(),
         );
+    }
+    if cow_preload {
+        env.insert("LD_PRELOAD".into(), CONTAINER_COW_PRELOAD.into());
     }
     if let Some(id) = &cfg.env.app_id {
         env.insert("GIZLET_APP_ID".into(), id.clone());
@@ -356,7 +361,7 @@ mod tests {
             panic!("expected Run");
         };
 
-        let env = build_container_env(&cfg, true, true);
+        let env = build_container_env(&cfg, true, true, false);
         assert_eq!(env.get("controlfolder").unwrap(), "/opt/tools/PortMaster");
         assert_eq!(env.get("GAMEDIR").unwrap(), "/pm/ports/io.pm.celeste");
         assert_eq!(env.get("GIZLET_SAVE_DIR").unwrap(), "/pm/save");
@@ -377,10 +382,14 @@ mod tests {
             env.get("GIZLET_BROKER").unwrap(),
             "/run/gizlet/broker/0123456789abcdef.sock"
         );
+        assert!(!env.contains_key("LD_PRELOAD"));
         assert!(env
             .get("LD_LIBRARY_PATH")
             .unwrap()
             .starts_with("/data/device/runtime/1/lib:/opt/tools/PortMaster/libs"));
+
+        let userns_env = build_container_env(&cfg, true, true, true);
+        assert_eq!(userns_env.get("LD_PRELOAD").unwrap(), CONTAINER_COW_PRELOAD);
     }
 
     #[test]

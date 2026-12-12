@@ -1,5 +1,5 @@
 load("@gizlet_os//devops/bazel/debian:defs.bzl", "debian_rootfs")
-load(":defs.bzl", "pm_binary", "pm_gl4es", "pm_gptokeyb2", "pm_rt1_fixture", "pm_runtime")
+load(":defs.bzl", "pm_binary", "pm_cow", "pm_gl4es", "pm_gptokeyb2", "pm_rt1_fixture", "pm_runtime")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -52,6 +52,13 @@ filegroup(
     output_group = "license",
 )
 
+pm_cow(
+    name = "pm_cow",
+    out = "libpm_cow.so",
+    root = ":build-root",
+    src = "pm_cow.c",
+)
+
 pm_runtime(
     name = "runtime",
     debs = "@forky_runtime//:debs",
@@ -64,6 +71,7 @@ pm_runtime(
     out = "runtime.sqfs",
     overlay = ["//:overlay"],
     pm = ":pm",
+    pm_cow = ":pm_cow",
     root = ":build-root",
 )
 
