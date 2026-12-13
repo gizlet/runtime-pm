@@ -10,6 +10,7 @@ tar -xzf /in/source.tar.gz -C "$src" --strip-components=1
 
 cd "$src"
 patch -p1 < /in/gptokeyb2-uinput-sock.patch
+patch -p1 < /in/gptokeyb2-legacy-mouse.patch
 # Upstream gptokeyb2 enables -Werror; GCC trips on -Werror=unused-but-set-variable.
 sed -i "s/ -Werror)/)/g" CMakeLists.txt
 mkdir -p build && cd build
@@ -177,6 +178,44 @@ EOF
 gcc -Wall -Wextra -Werror -pedantic -O2 -I"$src/src" "$src/src/uinput_sock.c" /tmp/test_uinput_sock.c -o /tmp/test_uinput_sock
 /tmp/test_uinput_sock
 rm -f /tmp/test_uinput_sock /tmp/test_uinput_sock.c
+
+cat > /tmp/test_mouse.c <<'EOF'
+#define main mapper_main
+#include "main.c"
+#undef main
+#undef NDEBUG
+#include <assert.h>
+
+int main(int argc, char **argv)
+{
+    assert(argc == 4);
+    string_init();
+    state_init();
+    config_init();
+    assert(config_load(argv[1], false) == 0);
+    int horizontal, vertical;
+    deadzone_mouse_calc(&horizontal, &vertical, 26214, -16384);
+    assert(horizontal == atoi(argv[2]) && vertical == atoi(argv[3]));
+    deadzone_mouse_calc(&horizontal, &vertical, 0, 0);
+    assert(horizontal == 0 && vertical == 0);
+    return 0;
+}
+EOF
+gcc -O2 -I"$src/src" -I"$src/interpose" -I/usr/include/libevdev-1.0 -I/usr/include/SDL2 \
+    /tmp/test_mouse.c $(find CMakeFiles/gptokeyb2.dir -name '*.o' ! -name main.c.o) \
+    -Llib -linterpose -levdev -lSDL2 -lm -o /tmp/test_mouse
+check_mouse() {
+    printf '%b\n' "$1" > /tmp/test.gptk
+    LD_LIBRARY_PATH="$PWD/lib" /tmp/test_mouse /tmp/test.gptk "$2" "$3"
+}
+check_mouse 'mouse_scale = 8192' 3 -2
+check_mouse 'mouse_scale = 6114\ndeadzone_y = 18000' 4 0
+check_mouse 'mouse_scale = 8192\ndeadzone_scale = 7' 5 -3
+check_mouse 'deadzone_scale = 7\nmouse_scale = 8192' 5 -3
+check_mouse '[config]\nmouse_scale = 7' 5 -3
+check_mouse 'mouse_scale = 0' 3 -2
+check_mouse 'mouse_scale = invalid' 3 -2
+check_mouse 'mouse_scale = 7\ndeadzone_mode = axial' 5 -3
 
 patchelf --replace-needed libinterpose.so libinterpose.aarch64.so gptokeyb2
 patchelf --set-rpath '$ORIGIN' gptokeyb2

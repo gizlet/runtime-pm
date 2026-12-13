@@ -113,6 +113,7 @@ def _pm_gptokeyb2_impl(ctx):
             ctx.file._script: "gptokeyb2.sh",
             ctx.file.source: "source.tar.gz",
             ctx.file.patch: "gptokeyb2-uinput-sock.patch",
+            ctx.file._mouse_patch: "gptokeyb2-legacy-mouse.patch",
         },
         outputs = [out, license_out],
         command = ["/bin/sh", "/in/gptokeyb2.sh", out.basename, license_out.basename],
@@ -135,6 +136,7 @@ pm_gptokeyb2 = rule(
         "root": attr.label(mandatory = True, allow_single_file = True, cfg = "exec"),
         "source": attr.label(mandatory = True, allow_single_file = True),
         "patch": attr.label(mandatory = True, allow_single_file = True),
+        "_mouse_patch": attr.label(default = ":gptokeyb2-legacy-mouse.patch", allow_single_file = True),
         "_script": attr.label(default = ":gptokeyb2.sh", allow_single_file = True),
     },
 )

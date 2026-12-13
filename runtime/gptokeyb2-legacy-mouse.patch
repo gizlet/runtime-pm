@@ -1,0 +1,68 @@
+--- a/src/analog.c
++++ b/src/analog.c
+@@ -262,4 +262,12 @@
+ void deadzone_mouse_calc(int *x, int *y, int in_x, int in_y)
+ {
++    int divisor = current_state.legacy_mouse_divisor;
++    if (current_state.deadzone_mode == DZ_DEFAULT && divisor > 0)
++    {
++        *x = abs(in_x) > current_state.deadzone_x ? in_x / divisor : 0;
++        *y = abs(in_y) > current_state.deadzone_y ? in_y / divisor : 0;
++        return;
++    }
++
+     vector2d vec2d_input;
+     vector2d vec2d_ouput;
+--- a/src/config.c
++++ b/src/config.c
+@@ -56,4 +56,5 @@
+     int state;
+     bool config_only;
++    bool explicit_scale;
+     char last_section[MAX_CONTROL_NAME];
+     gptokeyb_config *current_config;
+@@ -675,6 +676,9 @@
+         current_state.deadzone_mode = deadzone_get_mode(value);
+
+-    else if (strcasecmp(name, "deadzone_scale") == 0)
++    else if (strcasecmp(name, "deadzone_scale") == 0 || strcasecmp(name, "mouse_scale") == 0)
++    {
++        current_state.legacy_mouse_divisor = 0;
+         current_state.deadzone_scale = atoi_between(value, 1, 32768, 512);
++    }
+
+     else if (strcasecmp(name, "absolute_center_x") == 0)
+@@ -698,7 +702,4 @@
+     else if (strcasecmp(name, "absolute_screen_height") == 0)
+         current_state.absolute_screen_height = atoi_between(value, 1, 4320, 1080);
+-
+-    else if (strcasecmp(name, "mouse_scale") == 0)
+-        current_state.deadzone_scale = atoi_between(value, 1, 32768, 512);
+
+     else if (strcasecmp(name, "deadzone") == 0)
+@@ -1420,6 +1421,17 @@
+             gptk_hk_fix_text[gptk_hk_fix_offset++] = temp;
+         }
++        else if (strcasecmp(name, "mouse_scale") == 0)
++        {
++            if (!config->explicit_scale)
++            {
++                int divisor = atoi_between(token, 0, 32768, 0);
++                set_cfg_config(name, token, token_state);
++                current_state.legacy_mouse_divisor = divisor > 0 ? divisor : 8192;
++            }
++        }
+         else
+         {
++            if (strcasecmp(name, "deadzone_scale") == 0)
++                config->explicit_scale = true;
+             set_cfg_config(name, token, token_state);
+             // GPTK2_DEBUG("G: %s: %s\n", name, value);
+--- a/src/gptokeyb2.h
++++ b/src/gptokeyb2.h
+@@ -333,4 +333,5 @@
+     int deadzone_mode;
+     int deadzone_scale;
++    int legacy_mouse_divisor;
+
+     int deadzone_x;
