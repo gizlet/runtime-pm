@@ -51,7 +51,7 @@ def main() -> None:
         "## Upstream compiled components",
         "",
         f"- **pm runner & $controlfolder compatibility suite**: MIT License (`https://github.com/gizlet/runtime-pm`)",
-        f"- **gptokeyb2** (`{gptk_ver}`): GNU General Public License v2.0 (`https://github.com/PortsMaster/gptokeyb2`, patched with `runtime/gptokeyb2-uinput-sock.patch` for `GIZLET_UINPUT_SOCK`)",
+        f"- **gptokeyb2** (`{gptk_ver}`): GNU General Public License v2.0 (`https://github.com/PortsMaster/gptokeyb2`, patched with `runtime/gptokeyb2-uinput-sock.patch` for `GIZLET_UINPUT_SOCK` and `runtime/gptokeyb2-legacy-mouse.patch` for legacy analog cursor movement)",
         f"- **gl4es** (`{gl4es_commit[:12]}`): MIT License (`https://github.com/ptitSeb/gl4es`)",
         "",
         "## Corresponding source",
