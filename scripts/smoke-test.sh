@@ -840,6 +840,35 @@ EOF
 gcc -std=gnu11 -O2 -D_FORTIFY_SOURCE=2 -pthread "$work/cow_probe.c" -o "$unpriv_port/cow_probe"
 chmod 0755 "$unpriv_port/cow_probe"
 
+# Check what a native application sees inside PM, including the entire locale.
+cat > "$work/locale_probe.c" <<'EOF'
+#include <langinfo.h>
+#include <locale.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+int main(void) {
+    if (!setlocale(LC_ALL, "") || strcmp(nl_langinfo(CODESET), "UTF-8") != 0) {
+        fputs("PM did not initialize a full UTF-8 locale\n", stderr);
+        return 1;
+    }
+    const char original[] = "新的世界";
+    wchar_t wide[16];
+    char name[64];
+    if (mbstowcs(wide, original, 16) != 4 ||
+        wcstombs(name, wide, sizeof name) != strlen(original) ||
+        strcmp(name, original) != 0) {
+        fputs("UTF-8 filename round trip failed\n", stderr);
+        return 1;
+    }
+    return 0;
+}
+EOF
+gcc -std=gnu11 -O2 "$work/locale_probe.c" -o "$unpriv_port/locale_probe"
+chmod 0755 "$unpriv_port/locale_probe"
+
 cat > "$unpriv_port/unpriv_entry.sh" <<'EOF'
 #!/bin/bash
 set -eu
@@ -879,6 +908,9 @@ printf 'unpriv-overlay-write\n' > "$GAMEDIR/ro_file.txt"
 printf 'new-empty\n' > "$GAMEDIR/sub/deep/trunc_zero.bin"
 printf 'unpriv-created\n' > "$GAMEDIR/created.txt"
 printf 'unpriv-save\n' > "$GIZLET_SAVE_DIR/marker.txt"
+"$GAMEDIR/locale_probe"
+printf 'utf8-save\n' > "$GIZLET_SAVE_DIR/新的世界"
+[ "$(cat "$GIZLET_SAVE_DIR/新的世界")" = "utf8-save" ]
 
 # Exercise C open(O_RDWR), fopen(a), freopen(r+), symlink preservation, >4 MiB & >32 MiB lowerdir.
 "$GAMEDIR/cow_probe" "$GAMEDIR"
