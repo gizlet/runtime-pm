@@ -13,11 +13,11 @@ if readelf -l /in/pm | grep -q 'INTERP'; then
     exit 1
 fi
 
-# Unpack pinned forky runtime .debs, excluding all packages built from glibc
-# (libc6, libc-gconv-modules-extra, etc.). Unpack base-files first so usrmerge
+# Keep only the C.utf8 locale and its notice from glibc. The loader and
+# libraries come from Runtime 1. Unpack base-files first so usrmerge
 # symlinks exist before package contents are extracted.
 python3 - "$runtime" /tmp/sources.list <<'PY'
-import pathlib, subprocess, sys
+import pathlib, shutil, subprocess, sys, tempfile
 
 runtime = pathlib.Path(sys.argv[1])
 sources_out = pathlib.Path(sys.argv[2])
@@ -35,6 +35,15 @@ for deb in debs:
     else:
         src_name, src_ver = pkg, ver
     if src_name == "glibc":
+        if pkg == "libc-bin":
+            sources.add(f"{src_name}={src_ver}")
+            with tempfile.TemporaryDirectory() as tmp:
+                subprocess.check_call(["dpkg-deb", "-x", str(deb), tmp])
+                locale = pathlib.Path("usr/lib/locale/C.utf8")
+                shutil.copytree(pathlib.Path(tmp) / locale, runtime / locale)
+                notice = pathlib.Path("usr/share/doc/libc-bin/copyright")
+                (runtime / notice).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(pathlib.Path(tmp) / notice, runtime / notice)
         continue
     sources.add(f"{src_name}={src_ver}")
     non_glibc.append((0 if pkg == "base-files" else 1, deb))
@@ -44,6 +53,9 @@ for _, deb in sorted(non_glibc, key=lambda item: (item[0], item[1].name)):
 
 sources_out.write_text("".join(f"{s}\n" for s in sorted(sources)), encoding="utf-8")
 PY
+
+test -s "$runtime/usr/lib/locale/C.utf8/LC_CTYPE"
+test -s "$runtime/usr/share/doc/libc-bin/copyright"
 
 # Create alternatives / postinst symlinks not executed by dpkg-deb -x.
 ln -sf gawk "$runtime/usr/bin/awk"
@@ -67,7 +79,7 @@ find "$runtime" \( -type f -o -type l \) \( \
 
 rm -rf "$runtime/usr/lib/aarch64-linux-gnu/dri" "$runtime/usr/lib/aarch64-linux-gnu/gconv" \
        "$runtime/usr/lib/aarch64-linux-gnu/alsa-lib" "$runtime/usr/share/alsa" \
-       "$runtime/usr/share/doc/libc6" "$runtime/usr/share/doc/libc-bin" "$runtime/usr/share/doc/libc-gconv-modules-extra" \
+       "$runtime/usr/share/doc/libc6" "$runtime/usr/share/doc/libc-gconv-modules-extra" \
        "$runtime/etc/ld.so.cache" \
        "$runtime/var/lib/apt/lists/"* "$runtime/var/cache/apt/"* "$runtime/var/log/"* \
        "$runtime/usr/share/man/"* "$runtime/usr/share/info/"*

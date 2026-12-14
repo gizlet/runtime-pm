@@ -135,6 +135,13 @@
    "version": "1.0.8-7"
   },
   {
+   "name": "libc-bin",
+   "path": "pool/main/g/glibc/libc-bin_2.43-8_arm64.deb",
+   "sha256": "3fdb05b2cbd9e48a1c4dcb1757cd97a480040549633695796d536705e331bc48",
+   "size": 530944,
+   "version": "2.43-8"
+  },
+  {
    "name": "libc-gconv-modules-extra",
    "path": "pool/main/g/glibc/libc-gconv-modules-extra_2.43-8_arm64.deb",
    "sha256": "7061ba154355e8b6fce4b1b824b006fb98414a7ef810fab3054c40ae719c6ba6",

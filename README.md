@@ -4,6 +4,14 @@ Package ID: `io.gizlet.runtime-pm` (`kind = "runtime"`, Schema 3)
 
 Shared `kind = "runtime"` PortMaster base layer (`io.gizlet.runtime-pm`): Rust `pm` runner (`pm run --dir --entry --save`), `$controlfolder` compatibility shims (`control.txt`, `device_info.txt`, `mod_GizletOS.txt`, `mount`/`harbourmaster` shims), `gptokeyb2`, and `gl4es`, reusing Gizlet OS `Runtime 1` without bundling duplicate `libc6`/Mesa/ALSA/SDL2.
 
+## Container locale
+
+The PM container sets `LANG=C.UTF-8` and carries the complete matching Debian
+`libc-bin` locale data under `/usr/lib/locale/C.utf8`. This allows native
+filename conversions to round-trip non-ASCII paths, including Java applications
+where the native filename encoding can differ from the text encoding.
+The C library and dynamic loader still come from Runtime 1.
+
 ## Execution Model
 
 Legacy sectionless `.gptk` files using the default deadzone mode treat `mouse_scale` as a divisor of the raw stick value after the per-axis deadzone check. For example, an input of 26214 with `mouse_scale = 8192` moves the cursor by three units. This follows the [original analog calculation](https://github.com/PortsMaster/gptokeyb/blob/5b1284e1502548d476aa38e5979b0a8f48cb7b94/src/analog.cpp#L166-L207). Explicit `deadzone_scale` takes precedence in either order. Sectioned `[config]` files retain gptokeyb2's normalized scale.

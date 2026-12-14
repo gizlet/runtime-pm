@@ -44,6 +44,7 @@ def main() -> None:
         "compatibility suite (`/opt/tools/PortMaster/`), `gptokeyb2` (GPL-2.0), `gl4es` (MIT),",
         f"and minimal Debian `forky` arm64 utilities from https://snapshot.debian.org/archive/debian/{snapshot}/.",
         "",
+        "Only the C.utf8 locale data and its copyright notice are taken from Debian libc-bin (glibc).",
         "It strips and excludes `libc6`, Mesa (`libEGL*`, `libGLES*`, `libgbm*`, `libdrm*`, `dri/*`),",
         "ALSA (`libasound*`), and `libSDL2*`, reusing Gizlet OS `Runtime 1` at run time.",
         "Full license texts are stored inside `runtime.sqfs` under `/usr/share/doc/<package>/copyright`.",
