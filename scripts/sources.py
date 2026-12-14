@@ -119,7 +119,7 @@ def main() -> None:
             continue
         matched.add(package)
         source, _, override = entry.get("Source", package).partition(" ")
-        if source == "glibc":
+        if source == "glibc" and package != "libc-bin":
             continue
         source_versions.add((source, override.strip("()") or pkg_version))
 
