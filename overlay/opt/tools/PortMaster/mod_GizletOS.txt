@@ -133,11 +133,27 @@ EOF
 
 _pm_apply_gizlet_input
 
-export LIBGL_DRIVERS_PATH="${LIBGL_DRIVERS_PATH:-/data/device/runtime/1/lib/dri}"
+if [ "${GIZLET_PM_GRAPHICS:-mesa}" = g31 ]; then
+    # Re-sourcing control.txt must never re-enable Mesa or inherit a path
+    # from the host's runtime namespace.
+    if [ "${G31_DIAGNOSTIC:-0}" != 1 ]; then
+        unset LIBGL_DRIVERS_PATH GBM_BACKENDS_PATH DRIRC_CONFIGDIR MESA_SHADER_CACHE_DIR
+        unset __GLX_VENDOR_LIBRARY_NAME __GLX_FORCE_VENDOR_LIBRARY_0 __GLX_FORCE_VENDOR_LIBRARY_1
+        unset VK_ICD_FILENAMES VK_ADD_DRIVER_FILES PAN_I_WANT_A_BROKEN_VULKAN_DRIVER
+        unset LIBGL_ALWAYS_SOFTWARE LIBGL_ALWAYS_INDIRECT GALLIUM_DRIVER MESA_LOADER_DRIVER_OVERRIDE
+        unset MESA_GL_VERSION_OVERRIDE MESA_GLES_VERSION_OVERRIDE MESA_GLSL_VERSION_OVERRIDE
+        export __EGL_VENDOR_LIBRARY_DIRS=/data/device/runtime/1/share/glvnd/egl_vendor.d
+        export __EGL_VENDOR_LIBRARY_FILENAMES="$__EGL_VENDOR_LIBRARY_DIRS/50_g31.json"
+        export VK_DRIVER_FILES=/data/device/runtime/1/share/vulkan/icd.d/g31_icd.json
+    fi
+else
+    export LIBGL_DRIVERS_PATH="${LIBGL_DRIVERS_PATH:-/data/device/runtime/1/lib/dri}"
+fi
 export GODOT2_OPTS="-r ${DISPLAY_WIDTH:-640}x${DISPLAY_HEIGHT:-480} -f"
 export GODOT_OPTS="--resolution ${DISPLAY_WIDTH:-640}x${DISPLAY_HEIGHT:-480} -f"
 
-if [ -n "${LIBGL_ES:-}${LIBGL_GL:-}${LIBGL_FB:-}" ] && [ -d /usr/lib/gl4es ]; then
+if { [ "${GIZLET_PM_GRAPHICS:-mesa}" != g31 ] || [ "${G31_DIAGNOSTIC:-0}" = 1 ]; } &&
+   [ -n "${LIBGL_ES:-}${LIBGL_GL:-}${LIBGL_FB:-}" ] && [ -d /usr/lib/gl4es ]; then
     case ":${LD_LIBRARY_PATH:-}:" in
         *:/usr/lib/gl4es:*) ;;
         *) export LD_LIBRARY_PATH="/usr/lib/gl4es${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;

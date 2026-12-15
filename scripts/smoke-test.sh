@@ -8,6 +8,164 @@
 #      verifying $controlfolder, mod_GizletOS.txt (gizlet input resolve --sh),
 #      harbourmaster, mount shim, gptokeyb2, gl4es, and SIGTERM process cleanup.
 set -eu
+# Also callable with a preassembled ARM64 fixture. Only the temporary test
+# runtime receives mock probes. Nothing is installed into the supplied image.
+graphics_smoke() {
+    python3 - "$@" <<'PY'
+import ctypes, hashlib, json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+
+pm, runner, base = map(Path,sys.argv[1:])
+libc=ctypes.CDLL(None, use_errno=True)
+def no_new_privs():
+    if os.geteuid()==0:
+        os.setgroups([])
+        os.setgid(20000)
+        os.setuid(20000)
+    if libc.prctl(38,1,0,0,0):
+        raise OSError(ctypes.get_errno(),"PR_SET_NO_NEW_PRIVS")
+
+def put(path,data):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    path.write_bytes(data if isinstance(data,bytes) else data.encode())
+    path.chmod(0o755)
+
+with tempfile.TemporaryDirectory(prefix="pm-graphics-") as temp:
+    top=Path(temp)
+    top.chmod(0o755)
+    port=top/"port"
+    save=top/"save"
+    save.mkdir()
+    if os.geteuid()==0:
+        os.chown(save,20000,20000)
+    rt=top/"other-mount"
+    rt.mkdir()
+    shutil.copytree(base/"lib",rt/"lib",symlinks=True,ignore=shutil.ignore_patterns(
+        "libgbm*","libEGL_mesa*","libGLX_mesa*","libgallium*","libvulkan_*","dri","gbm"))
+    put(port/"check",r'''#!/bin/bash
+set -eu
+R=/data/device/runtime/1
+[ "$GIZLET_RUNTIME_1" = "$R" ]
+[ "$GIZLET_PM_GRAPHICS" = "$1" ]
+[ "$LD_PRELOAD" = /usr/lib/libpm_cow.so ]
+[ "$(awk '/^NoNewPrivs:/ {print $2}' /proc/self/status)" = 1 ]
+[ "$(awk 'NR==1 {print $3}' /proc/self/uid_map)" = 1 ]
+source "$controlfolder/device_info.txt"
+source "$controlfolder/mod_GizletOS.txt"
+source "$controlfolder/mod_GizletOS.txt"
+if [ "$1" = g31 ]; then
+    [ "$GPU_DRIVER" = g31 ]
+    [ "$GPU_DRIVER_VERSION" = "$3" ]
+    [ "$XDG_CACHE_HOME" = "/tmp/pm-cache/g31/$3/io.gizlet.graphics_test" ]
+    [ -w "$XDG_CACHE_HOME" ]
+    [[ ":$LD_LIBRARY_PATH:" != *:/usr/lib/gl4es:* ]]
+    [ -z "${LIBGL_DRIVERS_PATH+x}${GBM_BACKENDS_PATH+x}${MESA_SHADER_CACHE_DIR+x}" ]
+    if [ "$2" = diagnostic ]; then
+        [ "$G31_DIAGNOSTIC" = 1 ]
+        [ "$VK_DRIVER_FILES" = "$R/diagnostic/custom.json" ]
+        [ "$__EGL_VENDOR_LIBRARY_DIRS" = "$R/diagnostic/egl" ]
+        [ -z "${__EGL_VENDOR_LIBRARY_FILENAMES+x}" ]
+        [ "$__GLX_VENDOR_LIBRARY_NAME" = custom ]
+    else
+        [ "$VK_DRIVER_FILES" = "$R/share/vulkan/icd.d/g31_icd.json" ]
+        [ "$__EGL_VENDOR_LIBRARY_DIRS" = "$R/share/glvnd/egl_vendor.d" ]
+        [ "$__EGL_VENDOR_LIBRARY_FILENAMES" = "$__EGL_VENDOR_LIBRARY_DIRS/50_g31.json" ]
+        [ -z "${G31_DIAGNOSTIC+x}${__GLX_VENDOR_LIBRARY_NAME+x}${PAN_I_WANT_A_BROKEN_VULKAN_DRIVER+x}${LIBGL_ALWAYS_SOFTWARE+x}" ]
+        if source "$controlfolder/libgl_default.txt"; then exit 70; fi
+    fi
+else
+    [ "$VK_DRIVER_FILES" = "$R/share/vulkan/icd.d/panfrost_icd.json:$R/share/vulkan/icd.d/lvp_icd.json" ]
+    [ "$GBM_BACKENDS_PATH" = "$R/lib/gbm" ]
+    [ "$LIBGL_DRIVERS_PATH" = "$R/lib/dri" ]
+fi
+case " $DEVICE_CAPABILITIES " in
+    *" vulkan "*) [ "$2" = yes ];;
+    *) [ "$2" != yes ];;
+esac
+echo pm-graphics-ok
+''')
+    def invoke(profile,cap,expected=0,**extra):
+        env={"PATH":"/usr/bin:/bin","GIZLET_APP_ID":"io.gizlet.graphics_test",
+             "GIZLET_RUNTIME_1":str(rt),"GIZLET_RUNNER_ROOT":str(runner),
+             "VK_DRIVER_FILES":"/host/lib/wrong.json","LIBGL_ALWAYS_SOFTWARE":"1",
+             "GIZLET_PM_VULKAN":"1","GIZLET_PM_GRAPHICS":"forged",
+             "__GLX_VENDOR_LIBRARY_NAME":"mesa","PAN_I_WANT_A_BROKEN_VULKAN_DRIVER":"1"}
+        env.update(extra)
+        if os.geteuid()!=0 and "TMPDIR" in os.environ:
+            env["TMPDIR"]=os.environ["TMPDIR"]
+        run=subprocess.run([pm,"run",f"--dir={port}","--entry=check",f"--save={save}",
+            "--",profile,cap,generation],env=env,preexec_fn=no_new_privs,timeout=20,
+            capture_output=True,text=True)
+        assert run.returncode==expected,(profile,cap,run.returncode,run.stdout,run.stderr)
+        assert ("pm-graphics-ok" in run.stdout)==(expected==0),run.stdout
+        print("PM graphics userns",profile,cap,"status",expected)
+    generation="legacy"
+    icd=rt/"share/vulkan/icd.d"
+    for name in ["panfrost","lvp"]:
+        put(icd/(name+"_icd.json"),"{}")
+    probe=rt/"bin/gizlet-vk-info"
+    put(probe,"#!/bin/sh\nprintf 'type[0]: cpu\\nswapchain[0]: yes\\nvulkan: ok (1)\\n'\n")
+    invoke("mesa","no")
+    put(probe,"#!/bin/sh\nprintf 'type[0]: integrated-gpu\\nswapchain[0]: yes\\nvulkan: ok (1)\\n'\n")
+    invoke("mesa","yes")
+    for file in icd.iterdir():
+        file.unlink()
+    manifest=rt/"share/doc/g31/graphics.json"
+    if os.environ.get("G31_PM_DIST"):
+        # Optional real package from the caller, copied into scratch only.
+        dist=Path(os.environ["G31_PM_DIST"])
+        shutil.copytree(dist/"runtime",rt,dirs_exist_ok=True)
+        put(manifest,(dist/"graphics.json").read_bytes())
+    else:
+        # Offline fixture for CI. The mock payload is never dlopened or
+        # treated as a GPU result. It exercises the runner's digest checks.
+        payload={
+            "share/glvnd/egl_vendor.d/50_g31.json":'{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_g31.so.0"}}',
+            "share/vulkan/icd.d/g31_icd.json":'{"file_format_version":"1.0.0","ICD":{"library_path":"../../../lib/libvulkan_g31.so","api_version":"1.0.0"}}',
+            "share/doc/g31/NOTICE":"fixture"}
+        for lib in ["libg31_core.so.1","libEGL_g31.so.0","libgbm.so.1","libvulkan_g31.so"]:
+            payload["lib/"+lib]=b"\x7fELF\x02\x01"+bytes(10)+b"\x03\x00\xb7\x00"+lib.encode()
+        files={}
+        for rel,data in payload.items():
+            put(rt/rel,data)
+            files["runtime/"+rel]=hashlib.sha256((rt/rel).read_bytes()).hexdigest()
+        put(manifest,json.dumps(dict(schema=1,qualification="development",target="aarch64-unknown-linux-gnu",
+            files=files,source_sha256="1"*64,toolchain_sha256="2"*64,lock_sha256="3"*64)))
+    generation=hashlib.sha256(manifest.read_bytes()).hexdigest()
+    mock=r'''#!/bin/bash
+set -eu
+[ "$1" = --g31-compute ]
+[ "$GIZLET_RUNTIME_1" = /data/device/runtime/1 ]
+[ "$GIZLET_PM_GRAPHICS_ID" = "@ID@" ]
+[ "$VK_DRIVER_FILES" = "$GIZLET_RUNTIME_1/share/vulkan/icd.d/g31_icd.json" ]
+[ "$__EGL_VENDOR_LIBRARY_FILENAMES" = "$GIZLET_RUNTIME_1/share/glvnd/egl_vendor.d/50_g31.json" ]
+[ -z "${LD_PRELOAD+x}${G31_DIAGNOSTIC+x}" ]
+echo "G31 compute readback: ok"
+'''.replace("@ID@",generation)
+    invoke("g31","no")  # successful legacy output does not qualify
+    put(probe,mock+"exit 1\n")
+    invoke("g31","no")
+    put(probe,mock)
+    invoke("g31","yes")
+    invoke("g31","diagnostic",G31_DIAGNOSTIC="1",VK_DRIVER_FILES=str(rt/"diagnostic/custom.json"),
+        __EGL_VENDOR_LIBRARY_DIRS=str(rt/"diagnostic/egl"),__GLX_VENDOR_LIBRARY_NAME="custom")
+    invoke("g31","foreign-path",2,G31_DIAGNOSTIC="1")
+    put(icd/"lvp_icd.json","{}")
+    invoke("g31","mixed",126)
+    (icd/"lvp_icd.json").unlink()
+    blob=rt/"lib/libvulkan_g31.so"
+    blob.unlink()
+    invoke("g31","missing",126)
+    put(blob,"changed")
+    invoke("g31","changed",126)
+PY
+}
+
+if [ "${1:-}" = --graphics ]; then
+    [ "$#" -eq 4 ] || { echo "usage: $0 --graphics PM ROOTFS RUNTIME1" >&2; exit 2; }
+    graphics_smoke "$2" "$3" "$4"
+    exit
+fi
 
 [ $# -eq 1 ] || { echo "usage: $0 FILE.gzl" >&2; exit 2; }
 [ "$(id -u)" -eq 0 ] || { echo "smoke-test.sh must run as root." >&2; exit 2; }
@@ -406,6 +564,9 @@ fi
 step "Smoke test unprivileged pm run (UID 20000, NoNewPrivs=1, CLONE_NEWUSER, libpm_cow.so, ENOSPC, setsid cleanup)"
 chmod 0755 "$work"
 chmod -R a+rX "$rt1" "$rootfs" "$port" "$frt" "$mock_bin" "$pkg"
+
+step "Check graphics selection and capability proofs after the user namespace pivot"
+graphics_smoke "$pkg/bin/pm" "$rootfs" "$rt1"
 unpriv_save=$work/unpriv_save
 unpriv_save2=$work/unpriv_save2
 unpriv_detached_save=$work/unpriv_detached_save

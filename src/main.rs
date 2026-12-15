@@ -2,6 +2,7 @@
 
 mod cli;
 mod container;
+mod graphics;
 mod runtime;
 
 use std::collections::HashMap;

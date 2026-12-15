@@ -136,31 +136,12 @@ pub fn build_container_env(
         format!("{CONTAINER_HOME_DIR}/.local/state"),
     );
     env.insert("XDG_CACHE_HOME".into(), "/tmp/pm-cache".into());
-    env.insert("MESA_SHADER_CACHE_DIR".into(), "/tmp/pm-cache/mesa".into());
     env.insert(
         "GST_REGISTRY_1_0".into(),
         "/tmp/pm-cache/gstreamer-1.0/registry.bin".into(),
     );
     env.insert("GST_REGISTRY_FORK".into(), "no".into());
     env.insert("LD_LIBRARY_PATH".into(), default_ld_library_path());
-    env.insert(
-        "__EGL_VENDOR_LIBRARY_DIRS".into(),
-        format!("{CONTAINER_RUNTIME_1}/share/glvnd/egl_vendor.d"),
-    );
-    env.insert(
-        "LIBGL_DRIVERS_PATH".into(),
-        format!("{CONTAINER_RUNTIME_1}/lib/dri"),
-    );
-    env.insert(
-        "GBM_BACKENDS_PATH".into(),
-        format!("{CONTAINER_RUNTIME_1}/lib/gbm"),
-    );
-    env.insert(
-        "VK_DRIVER_FILES".into(),
-        format!(
-            "{CONTAINER_RUNTIME_1}/share/vulkan/icd.d/panfrost_icd.json:{CONTAINER_RUNTIME_1}/share/vulkan/icd.d/lvp_icd.json"
-        ),
-    );
     env.insert(
         "OPENSSL_MODULES".into(),
         format!("{CONTAINER_RUNTIME_1}/lib/ossl-modules"),
@@ -551,10 +532,7 @@ mod tests {
     #[test]
     fn host_socket_bind_plan_covers_broker_and_uinput_sock_and_rejects_unsafe_paths() {
         let mut map = HashMap::new();
-        map.insert(
-            "GIZLET_BROKER".into(),
-            "/run/gizlet/broker/app.sock".into(),
-        );
+        map.insert("GIZLET_BROKER".into(), "/run/gizlet/broker/app.sock".into());
         map.insert(
             "GIZLET_UINPUT_SOCK".into(),
             "/run/gizlet/uinput/app.sock".into(),
@@ -580,11 +558,15 @@ mod tests {
             vec![
                 SocketBindMount {
                     host_path: PathBuf::from("/run/gizlet/broker/app.sock"),
-                    container_target: PathBuf::from("/tmp/pm-session.42/root/run/gizlet/broker/app.sock"),
+                    container_target: PathBuf::from(
+                        "/tmp/pm-session.42/root/run/gizlet/broker/app.sock"
+                    ),
                 },
                 SocketBindMount {
                     host_path: PathBuf::from("/run/gizlet/uinput/app.sock"),
-                    container_target: PathBuf::from("/tmp/pm-session.42/root/run/gizlet/uinput/app.sock"),
+                    container_target: PathBuf::from(
+                        "/tmp/pm-session.42/root/run/gizlet/uinput/app.sock"
+                    ),
                 },
             ]
         );

@@ -108,11 +108,19 @@ fi
 # GPU driver probe
 export GPU_DRIVER="Unknown"
 export GPU_DRIVER_VERSION="Unknown"
-if [ -e /sys/class/drm/renderD128/device/driver ]; then
-    _drv="$(readlink -f /sys/class/drm/renderD128/device/driver 2>/dev/null || true)"
-    [ -n "$_drv" ] && export GPU_DRIVER="${_drv##*/}"
-elif [ -e /data/device/runtime/1/lib/dri/panfrost_dri.so ]; then
-    export GPU_DRIVER="panfrost"
+if [ "${GIZLET_PM_GRAPHICS:-mesa}" = g31 ]; then
+    export GPU_DRIVER=g31
+    export GPU_DRIVER_VERSION="${GIZLET_PM_GRAPHICS_ID:-Unknown}"
+else
+    for _node in /sys/class/drm/renderD*/device/driver; do
+        [ -e "$_node" ] || continue
+        _drv="$(readlink -f "$_node" 2>/dev/null || true)"
+        [ -n "$_drv" ] && export GPU_DRIVER="${_drv##*/}"
+        break
+    done
+    if [ "$GPU_DRIVER" = Unknown ] && [ -e /data/device/runtime/1/lib/dri/panfrost_dri.so ]; then
+        export GPU_DRIVER="panfrost"
+    fi
 fi
 
 # Display resolution & refresh rate from DRM / fb0 sysfs
@@ -176,9 +184,15 @@ else
 fi
 export param_device="${param_device:-r36s}"
 
-_caps="aarch64 opengl gles ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT} ${ASPECT_X}:${ASPECT_Y} analog_0 analog_1 analog_2 1gb restore"
-if [ -e /data/device/runtime/1/share/vulkan/icd.d/panfrost_icd.json ] || \
-   [ -e /data/device/runtime/1/share/vulkan/icd.d/lvp_icd.json ]; then
+_caps="aarch64"
+if [ "${GIZLET_PM_GRAPHICS:-mesa}" = g31 ]; then
+    if [ "${GIZLET_PM_GLES:-0}" = 1 ]; then _caps="$_caps gles"; fi
+else
+    _caps="$_caps opengl gles"
+fi
+_caps="$_caps ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT} ${ASPECT_X}:${ASPECT_Y} analog_0 analog_1 analog_2 1gb restore"
+# Only the namespace-local runner probe may grant a Vulkan capability.
+if [ "${GIZLET_PM_VULKAN:-0}" = 1 ]; then
     _caps="$_caps vulkan"
 fi
 if [ "$DISPLAY_WIDTH" -ge 960 ] || [ "$DISPLAY_HEIGHT" -ge 720 ]; then

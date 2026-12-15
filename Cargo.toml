@@ -8,6 +8,7 @@ description = "Gizlet PortMaster shared runtime runner"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

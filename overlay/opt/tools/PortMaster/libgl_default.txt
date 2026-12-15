@@ -1,6 +1,10 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # Enables gl4es OpenGL-over-GLES2 translation for ports requesting LIBGL.
+if [ "${GIZLET_PM_GRAPHICS:-mesa}" = g31 ] && [ "${G31_DIAGNOSTIC:-0}" != 1 ]; then
+    echo 'PortMaster: gl4es requires G31_DIAGNOSTIC=1 on the G31 development runtime' >&2
+    return 1 2>/dev/null || exit 1
+fi
 
 export LIBGL_ES="${LIBGL_ES:-2}"
 export LIBGL_GL="${LIBGL_GL:-21}"

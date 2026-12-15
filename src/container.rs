@@ -816,7 +816,13 @@ mod linux {
         signals.restore_in_child();
         let gamedir = container_gamedir(&cfg.game_name);
         let entry_path = container_entry(&cfg.game_name, &cfg.entry);
-        let env_map = build_container_env(cfg, has_fonts, has_input_config, cow_preload);
+        let mut env_map = build_container_env(cfg, has_fonts, has_input_config, cow_preload);
+        if let Err(e) =
+            crate::graphics::configure(Path::new(CONTAINER_RUNTIME_1), cfg, &mut env_map)
+        {
+            eprintln!("pm: graphics: {e}");
+            unsafe { libc::_exit(126) }
+        }
 
         if let Ok(gamedir_c) = cstr_str(&gamedir) {
             let _ = unsafe { libc::chdir(gamedir_c.as_ptr()) };
@@ -905,9 +911,9 @@ mod linux {
     fn mount_sys(sys_target: &Path, in_userns: bool) -> Result<(), String> {
         fs::create_dir_all(sys_target)
             .map_err(|e| format!("mkdir {}: {e}", sys_target.display()))?;
-        if in_userns {
-            mount_bind_path(Path::new("/sys"), sys_target, true)?;
-        } else if mount_bind_path_io(Path::new("/sys"), sys_target, false).is_err() {
+        // User namespaces must preserve locked submounts. For root, retry
+        // recursively only when the inexpensive single bind is unavailable.
+        if in_userns || mount_bind_path_io(Path::new("/sys"), sys_target, false).is_err() {
             mount_bind_path(Path::new("/sys"), sys_target, true)?;
         }
         let _ = remount_ro(
@@ -1420,11 +1426,7 @@ mod linux {
         resolved_cfg.env.runtime_1 = canon_rt1.clone();
         resolved_cfg.env.runner_root = canon_runner_root;
         resolved_cfg.env.runtimes = resolved_runtimes;
-        resolved_cfg.env.broker = cfg
-            .env
-            .broker
-            .as_deref()
-            .and_then(resolve_host_unix_socket);
+        resolved_cfg.env.broker = cfg.env.broker.as_deref().and_then(resolve_host_unix_socket);
         resolved_cfg.env.uinput_sock = cfg
             .env
             .uinput_sock
