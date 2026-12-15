@@ -48,6 +48,7 @@ R=/data/device/runtime/1
 [ "$GIZLET_RUNTIME_1" = "$R" ]
 [ "$GIZLET_PM_GRAPHICS" = "$1" ]
 [ "$LD_PRELOAD" = /usr/lib/libpm_cow.so ]
+[ -z "${WRAPPED_PRELOAD+x}" ]
 [ "$(awk '/^NoNewPrivs:/ {print $2}' /proc/self/status)" = 1 ]
 [ "$(awk 'NR==1 {print $3}' /proc/self/uid_map)" = 1 ]
 source "$controlfolder/device_info.txt"
@@ -82,32 +83,37 @@ case " $DEVICE_CAPABILITIES " in
     *" vulkan "*) [ "$2" = yes ];;
     *) [ "$2" != yes ];;
 esac
+case " $DEVICE_CAPABILITIES " in
+    *" gles "*) [ "$4" = yes ];;
+    *) [ "$4" = no ];;
+esac
 echo pm-graphics-ok
 ''')
-    def invoke(profile,cap,expected=0,**extra):
+    def invoke(profile,cap,expected=0,gles="no",**extra):
         env={"PATH":"/usr/bin:/bin","GIZLET_APP_ID":"io.gizlet.graphics_test",
              "GIZLET_RUNTIME_1":str(rt),"GIZLET_RUNNER_ROOT":str(runner),
              "VK_DRIVER_FILES":"/host/lib/wrong.json","LIBGL_ALWAYS_SOFTWARE":"1",
-             "GIZLET_PM_VULKAN":"1","GIZLET_PM_GRAPHICS":"forged",
+             "GIZLET_PM_VULKAN":"1","GIZLET_PM_GLES":"1","GIZLET_PM_GRAPHICS":"forged",
+             "WRAPPED_PRELOAD":"/host/not-mounted.so",
              "__GLX_VENDOR_LIBRARY_NAME":"mesa","PAN_I_WANT_A_BROKEN_VULKAN_DRIVER":"1"}
         env.update(extra)
         if os.geteuid()!=0 and "TMPDIR" in os.environ:
             env["TMPDIR"]=os.environ["TMPDIR"]
         run=subprocess.run([pm,"run",f"--dir={port}","--entry=check",f"--save={save}",
-            "--",profile,cap,generation],env=env,preexec_fn=no_new_privs,timeout=20,
+            "--",profile,cap,generation,gles],env=env,preexec_fn=no_new_privs,timeout=20,
             capture_output=True,text=True)
         assert run.returncode==expected,(profile,cap,run.returncode,run.stdout,run.stderr)
         assert ("pm-graphics-ok" in run.stdout)==(expected==0),run.stdout
-        print("PM graphics userns",profile,cap,"status",expected)
+        print("PM graphics userns",profile,"Vulkan",cap,"GLES",gles,"status",expected)
     generation="legacy"
     icd=rt/"share/vulkan/icd.d"
     for name in ["panfrost","lvp"]:
         put(icd/(name+"_icd.json"),"{}")
     probe=rt/"bin/gizlet-vk-info"
     put(probe,"#!/bin/sh\nprintf 'type[0]: cpu\\nswapchain[0]: yes\\nvulkan: ok (1)\\n'\n")
-    invoke("mesa","no")
+    invoke("mesa","no",gles="yes")
     put(probe,"#!/bin/sh\nprintf 'type[0]: integrated-gpu\\nswapchain[0]: yes\\nvulkan: ok (1)\\n'\n")
-    invoke("mesa","yes")
+    invoke("mesa","yes",gles="yes")
     for file in icd.iterdir():
         file.unlink()
     manifest=rt/"share/doc/g31/graphics.json"
@@ -147,6 +153,18 @@ echo "G31 compute readback: ok"
     invoke("g31","no")
     put(probe,mock)
     invoke("g31","yes")
+    gl_probe=rt/"bin/gizlet-gl-info"
+    gl_mock=mock.replace("--g31-compute","--g31-render").replace(
+        'echo "G31 compute readback: ok"',
+        'echo "renderer: Mali-G31 (Gizlet G31)"\necho "G31 render readback: ok"')
+    put(gl_probe,gl_mock.replace("G31 render","G31 diagnostic render"))
+    invoke("g31","yes")
+    put(gl_probe,gl_mock.replace("Gizlet G31","Panfrost"))
+    invoke("g31","yes")
+    put(gl_probe,gl_mock+"exit 1\n")
+    invoke("g31","yes")
+    put(gl_probe,gl_mock)
+    invoke("g31","yes",gles="yes")
     invoke("g31","diagnostic",G31_DIAGNOSTIC="1",VK_DRIVER_FILES=str(rt/"diagnostic/custom.json"),
         __EGL_VENDOR_LIBRARY_DIRS=str(rt/"diagnostic/egl"),__GLX_VENDOR_LIBRARY_NAME="custom")
     invoke("g31","foreign-path",2,G31_DIAGNOSTIC="1")

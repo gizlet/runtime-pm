@@ -24,6 +24,8 @@ is private to the invocation, application and graphics generation.
 The G31 path sets the matching vendor JSON and ICD, omits Mesa plugin
 directories and excludes gl4es. Only a successful, namespace-local
 `bin/gizlet-vk-info --g31-compute` readback enables the Vulkan capability.
+GLES requires a matching hardware renderer and successful
+`bin/gizlet-gl-info --g31-render` readback from the same runtime.
 Legacy Mesa images retain their loader paths and gl4es. Their Vulkan
 probe must find a hardware device with swapchain support. Missing or
 failed probes leave Vulkan unavailable.

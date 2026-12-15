@@ -247,12 +247,10 @@ pub fn generation(root: &Path) -> Result<Option<String>, String> {
 }
 
 fn probe(root: &Path, entry: &str, args: &[&str], env: &Env) -> Option<String> {
-    let binary = root.join("bin").join(entry);
-    let attrs = fs::symlink_metadata(&binary).ok()?;
-    if !attrs.is_file() || attrs.len() == 0 {
-        return None;
-    }
-    let mut child = Command::new(binary)
+    let binary = format!("bin/{entry}");
+    // Reject a redirected bin directory as well as a symlinked helper.
+    file(root, &binary).ok()?;
+    let mut child = Command::new(root.join(binary))
         .args(args)
         .env_clear()
         .envs(env)
@@ -296,7 +294,7 @@ fn probe(root: &Path, entry: &str, args: &[&str], env: &Env) -> Option<String> {
 }
 
 fn vulkan(report: &str, g31: bool) -> bool {
-    if report.contains("llvmpipe") && g31 {
+    if (report.contains("llvmpipe") || report.contains("diagnostic")) && g31 {
         return false;
     }
     if g31 {
@@ -318,6 +316,14 @@ fn vulkan(report: &str, g31: bool) -> bool {
                     .lines()
                     .any(|line| line == format!("swapchain[{index}]: yes"))
         })
+}
+
+fn gles(report: &str) -> bool {
+    !report.contains("diagnostic")
+        && report
+            .lines()
+            .any(|line| line == "renderer: Mali-G31 (Gizlet G31)")
+        && report.lines().any(|line| line == "G31 render readback: ok")
 }
 
 pub fn configure(root: &Path, cfg: &RunConfig, env: &mut Env) -> Result<(), String> {
@@ -377,12 +383,7 @@ pub fn configure(root: &Path, cfg: &RunConfig, env: &mut Env) -> Result<(), Stri
     if probe(root, "gizlet-vk-info", args, env).is_some_and(|s| vulkan(&s, g31)) {
         env.insert("GIZLET_PM_VULKAN".into(), "1".into());
     }
-    if g31
-        && probe(root, "gizlet-gl-info", &[], env).is_some_and(|s| {
-            s.lines().any(|l| l == "renderer: Mali-G31 (Gizlet G31)")
-                && s.lines().any(|l| l.starts_with("render: ok ("))
-        })
-    {
+    if g31 && probe(root, "gizlet-gl-info", &["--g31-render"], env).is_some_and(|s| gles(&s)) {
         env.insert("GIZLET_PM_GLES".into(), "1".into());
     }
     Ok(())
@@ -483,6 +484,20 @@ mod tests {
         fs::remove_file(f.0.join("lib/libgbm.so.1")).unwrap();
         symlink("libg31_core.so.1", f.0.join("lib/libgbm.so.1")).unwrap();
         assert!(generation(&f.0).is_err());
+    }
+
+    #[test]
+    fn gles_requires_qualified_readback_and_g31_renderer() {
+        let render = "renderer: Mali-G31 (Gizlet G31)";
+        assert!(gles(&format!("{render}\nG31 render readback: ok\n")));
+        assert!(!gles(&format!("{render}\nrender: ok (64 128 191)")));
+        assert!(!gles(&format!(
+            "{render}\nG31 diagnostic render readback: ok"
+        )));
+        assert!(!gles(
+            "renderer: Mali-G31 (Panfrost)\nG31 render readback: ok"
+        ));
+        assert!(!gles(&format!("{render}\nG31 render readback: ok?")));
     }
 
     #[test]
