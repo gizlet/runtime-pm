@@ -1143,4 +1143,7 @@ fi
 step "Smoke test GIZLET_UINPUT_SOCK forwarding + gptokeyb2 under UID 20001 + NoNewPrivs=1"
 "$project/scripts/uinput-sock-test.sh" "$pkg/bin/pm" "$pkg/runtime.sqfs" "$rt1"
 
+step "Smoke test GIZLET_LOCAL_ASSETS_JSON (root lowerdir, nested OverlayFS, RO file bind mount)"
+"$project/scripts/local-assets-test.sh" "$pkg/bin/pm" "$pkg/runtime.sqfs" "$rt1"
+
 echo "smoke-test.sh: all checks passed"

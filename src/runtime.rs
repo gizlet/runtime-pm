@@ -1,13 +1,15 @@
 //! Pure runtime layout, OverlayFS option escaping, mountinfo parsing, and environment construction.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use crate::cli::RunConfig;
+use crate::cli::{LocalAsset, LocalAssetKind, RunConfig};
+pub use crate::cli::local_asset_env_var_name;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const CONTAINER_RUNTIME_1: &str = "/data/device/runtime/1";
 pub const CONTAINER_CONTROLFOLDER: &str = "/opt/tools/PortMaster";
 pub const CONTAINER_RUNTIMES_DIR: &str = "/run/pm/runtimes";
+pub const CONTAINER_LOCAL_ASSETS_DIR: &str = "/run/pm/local-assets";
 pub const CONTAINER_PM_LIBS_DIR: &str = "/opt/tools/PortMaster/libs";
 pub const CONTAINER_SAVE_DIR: &str = "/pm/save";
 pub const CONTAINER_HOME_DIR: &str = "/home/pm";
@@ -75,6 +77,102 @@ pub fn build_overlay_options(
         opts.push_str(",userxattr");
     }
     Ok(opts)
+}
+
+/// Returns the root-mounted (`mount == ""`) directory local asset, if any.
+pub fn find_root_local_dir(local_assets: &[LocalAsset]) -> Option<&LocalAsset> {
+    local_assets
+        .iter()
+        .find(|asset| asset.kind == LocalAssetKind::Dir && asset.mount.is_empty())
+}
+
+/// Orders lowerdirs for the main `$GAMEDIR` OverlayFS mount so precedence is always:
+/// `lower_rw` (if any) > `port_dir` (the shell `.gzl`) > `root_local_dir` (if any).
+pub fn build_gamedir_overlay_lowers<'a>(
+    lower_rw: Option<&'a Path>,
+    port_dir: &'a Path,
+    root_local_dir: Option<&'a Path>,
+) -> Vec<&'a Path> {
+    let mut lowers = Vec::with_capacity(3);
+    if let Some(rw) = lower_rw {
+        lowers.push(rw);
+    }
+    lowers.push(port_dir);
+    if let Some(local) = root_local_dir {
+        lowers.push(local);
+    }
+    lowers
+}
+
+/// Orders lowerdirs for a nested `$GAMEDIR/<mount>` OverlayFS mount so precedence is always:
+/// `nested_lower_rw` (if any) > `cfg_subdir` (shell files under `cfg.dir/<mount>`, if any) > `local_dir`.
+pub fn build_nested_overlay_lowers<'a>(
+    nested_lower_rw: Option<&'a Path>,
+    cfg_subdir: Option<&'a Path>,
+    local_dir: &'a Path,
+) -> Vec<&'a Path> {
+    let mut lowers = Vec::with_capacity(3);
+    if let Some(rw) = nested_lower_rw {
+        lowers.push(rw);
+    }
+    if let Some(sub) = cfg_subdir {
+        lowers.push(sub);
+    }
+    lowers.push(local_dir);
+    lowers
+}
+
+/// Computes the persistent OverlayFS `(upperdir, workdir)` under `save_dir` for a nested local directory asset.
+pub fn local_asset_overlay_dirs(save_dir: &Path, asset_name: &str) -> (PathBuf, PathBuf) {
+    let base = save_dir.join("local-assets").join(asset_name);
+    (base.join("upper"), base.join("work"))
+}
+
+/// Container-side mount path for a local asset slot (`$GAMEDIR` when `mount == ""`, else `$GAMEDIR/<mount>`).
+pub fn local_asset_container_path(game_name: &str, mount: &str) -> String {
+    let gamedir = container_gamedir(game_name);
+    if mount.is_empty() {
+        gamedir
+    } else {
+        format!("{gamedir}/{mount}")
+    }
+}
+
+/// Container-side path of the read-only bind-mount backing an overlay-incompatible local dir fallback.
+pub fn local_asset_ro_view_container(asset_name: &str) -> String {
+    format!("{CONTAINER_LOCAL_ASSETS_DIR}/{asset_name}")
+}
+
+/// Candidate host file paths where `--entry` may live, in precedence order (`port_dir` first,
+/// followed by any matching local asset slot).
+pub fn host_entry_candidates(
+    port_dir: &Path,
+    entry: &str,
+    local_assets: &[LocalAsset],
+) -> Vec<PathBuf> {
+    let mut cands = Vec::with_capacity(1 + local_assets.len());
+    cands.push(port_dir.join(entry));
+    for asset in local_assets {
+        match asset.kind {
+            LocalAssetKind::Dir if asset.mount.is_empty() => {
+                cands.push(asset.path.join(entry));
+            }
+            LocalAssetKind::Dir => {
+                if let Some(rel) = entry
+                    .strip_prefix(asset.mount.as_str())
+                    .and_then(|rest| rest.strip_prefix('/'))
+                {
+                    cands.push(asset.path.join(rel));
+                }
+            }
+            LocalAssetKind::File => {
+                if entry == asset.mount {
+                    cands.push(asset.path.clone());
+                }
+            }
+        }
+    }
+    cands
 }
 
 /// Returns true when a runtime `mount_name` represents a SquashFS image that scripts check with `[ -f ]`.
@@ -215,6 +313,12 @@ pub fn build_container_env(
         env.insert(
             "GIZLET_UINPUT_SOCK".into(),
             uinput_sock.display().to_string(),
+        );
+    }
+    for asset in &cfg.env.local_assets {
+        env.insert(
+            local_asset_env_var_name(&asset.name),
+            local_asset_container_path(&cfg.game_name, &asset.mount),
         );
     }
     if let Some(drv) = &cfg.env.sdl_videodriver {
@@ -600,5 +704,176 @@ mod tests {
         assert!(plan_socket_bind_mount(Path::new("/"), staging).is_err());
         assert!(plan_socket_bind_mount(Path::new("/run/../etc/passwd"), staging).is_err());
         assert!(plan_socket_bind_mount(Path::new("/run/./uinput.sock"), staging).is_err());
+    }
+
+    #[test]
+    fn gamedir_overlay_lowers_preserve_shell_precedence_and_escape_paths() {
+        let lower_rw = Path::new("/tmp/pm-session.1/lower-rw");
+        let port_dir = Path::new("/data/apps/io.gizlet.pm-gta-sa");
+        let local_dir = Path::new("/media/tf2/ports/GTA: San Andreas, ZH\\rev1");
+        let upper = Path::new("/data/saves/gtasa/upper");
+        let work = Path::new("/data/saves/gtasa/work");
+
+        // Unprivileged userns: lower_rw > cfg.dir > local_dir, with userxattr and escaped options.
+        let userns_lowers = build_gamedir_overlay_lowers(Some(lower_rw), port_dir, Some(local_dir));
+        assert_eq!(userns_lowers, vec![lower_rw, port_dir, local_dir]);
+        let userns_opts = build_overlay_options(&userns_lowers, upper, work, true).unwrap();
+        assert_eq!(
+            userns_opts,
+            "lowerdir=/tmp/pm-session.1/lower-rw:/data/apps/io.gizlet.pm-gta-sa:/media/tf2/ports/GTA\\: San Andreas\\, ZH\\\\rev1,upperdir=/data/saves/gtasa/upper,workdir=/data/saves/gtasa/work,userxattr"
+        );
+
+        // Root mode: cfg.dir > local_dir, without userxattr.
+        let root_lowers = build_gamedir_overlay_lowers(None, port_dir, Some(local_dir));
+        assert_eq!(root_lowers, vec![port_dir, local_dir]);
+        let root_opts = build_overlay_options(&root_lowers, upper, work, false).unwrap();
+        assert_eq!(
+            root_opts,
+            "lowerdir=/data/apps/io.gizlet.pm-gta-sa:/media/tf2/ports/GTA\\: San Andreas\\, ZH\\\\rev1,upperdir=/data/saves/gtasa/upper,workdir=/data/saves/gtasa/work"
+        );
+
+        // Without root local asset, lowers remain unchanged.
+        assert_eq!(
+            build_gamedir_overlay_lowers(Some(lower_rw), port_dir, None),
+            vec![lower_rw, port_dir]
+        );
+        assert_eq!(
+            build_gamedir_overlay_lowers(None, port_dir, None),
+            vec![port_dir]
+        );
+    }
+
+    #[test]
+    fn nested_overlay_lowers_and_save_dirs_match_contract() {
+        let save = Path::new("/data/profiles/p1/apps/gtasa");
+        let (upper, work) = local_asset_overlay_dirs(save, "zh-patch");
+        assert_eq!(
+            upper,
+            PathBuf::from("/data/profiles/p1/apps/gtasa/local-assets/zh-patch/upper")
+        );
+        assert_eq!(
+            work,
+            PathBuf::from("/data/profiles/p1/apps/gtasa/local-assets/zh-patch/work")
+        );
+
+        let nested_rw = Path::new("/tmp/pm-session.1/local-lower-rw/zh-patch");
+        let cfg_sub = Path::new("/data/apps/gtasa/patches/zh");
+        let local_dir = Path::new("/media/tf2/mods/zh:pack,1");
+
+        let with_cfg_sub = build_nested_overlay_lowers(Some(nested_rw), Some(cfg_sub), local_dir);
+        assert_eq!(with_cfg_sub, vec![nested_rw, cfg_sub, local_dir]);
+        let opts = build_overlay_options(&with_cfg_sub, &upper, &work, true).unwrap();
+        assert_eq!(
+            opts,
+            "lowerdir=/tmp/pm-session.1/local-lower-rw/zh-patch:/data/apps/gtasa/patches/zh:/media/tf2/mods/zh\\:pack\\,1,upperdir=/data/profiles/p1/apps/gtasa/local-assets/zh-patch/upper,workdir=/data/profiles/p1/apps/gtasa/local-assets/zh-patch/work,userxattr"
+        );
+
+        assert_eq!(
+            build_nested_overlay_lowers(Some(nested_rw), None, local_dir),
+            vec![nested_rw, local_dir]
+        );
+        assert_eq!(
+            build_nested_overlay_lowers(None, Some(cfg_sub), local_dir),
+            vec![cfg_sub, local_dir]
+        );
+        assert_eq!(
+            build_nested_overlay_lowers(None, None, local_dir),
+            vec![local_dir]
+        );
+    }
+
+    #[test]
+    fn local_asset_env_vars_and_entry_candidates_match_contract() {
+        let mut map = HashMap::new();
+        map.insert("GIZLET_APP_ID".into(), "io.gizlet.pm-gta-sa".into());
+        map.insert(
+            "GIZLET_LOCAL_ASSETS_JSON".into(),
+            r#"[
+                {"name":"zh-patch.v1","kind":"dir","mount":"patches/zh","path":"/media/tf2/mods/zh"},
+                {"name":"rom","kind":"file","mount":"rom/game.gba","path":"/data/cache/game.gba"}
+            ]"#
+            .into(),
+        );
+        let env_cfg = env_config_from_map(&map).unwrap();
+        let Command::Run(cfg) = parse_args(
+            &[
+                "run".into(),
+                "--dir=/data/apps/io.gizlet.pm-gta-sa".into(),
+                "--entry=port.sh".into(),
+                "--save=/data/saves/gtasa".into(),
+            ],
+            env_cfg,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+
+        assert_eq!(find_root_local_dir(&cfg.env.local_assets), None);
+        assert_eq!(
+            local_asset_container_path("io.gizlet.pm-gta-sa", ""),
+            "/pm/ports/io.gizlet.pm-gta-sa"
+        );
+        assert_eq!(
+            local_asset_container_path("io.gizlet.pm-gta-sa", "patches/zh"),
+            "/pm/ports/io.gizlet.pm-gta-sa/patches/zh"
+        );
+        assert_eq!(
+            local_asset_env_var_name("zh-patch.v1"),
+            "GIZLET_ASSET_ZH_PATCH_V1_PATH"
+        );
+        assert_eq!(
+            local_asset_ro_view_container("gamedata"),
+            "/run/pm/local-assets/gamedata"
+        );
+
+        let container_env = build_container_env(&cfg, false, false, false);
+        assert_eq!(
+            container_env.get("GIZLET_ASSET_ZH_PATCH_V1_PATH").unwrap(),
+            "/pm/ports/io.gizlet.pm-gta-sa/patches/zh"
+        );
+        assert_eq!(
+            container_env.get("GIZLET_ASSET_ROM_PATH").unwrap(),
+            "/pm/ports/io.gizlet.pm-gta-sa/rom/game.gba"
+        );
+
+        // Host entry candidates preserve port_dir precedence and enforce segment boundaries.
+        let port_dir = Path::new("/data/apps/shell");
+        assert_eq!(
+            host_entry_candidates(port_dir, "patches/zh/run.sh", &cfg.env.local_assets),
+            vec![
+                PathBuf::from("/data/apps/shell/patches/zh/run.sh"),
+                PathBuf::from("/media/tf2/mods/zh/run.sh"),
+            ]
+        );
+        assert_eq!(
+            host_entry_candidates(port_dir, "patches/zh-tw/run.sh", &cfg.env.local_assets),
+            vec![PathBuf::from("/data/apps/shell/patches/zh-tw/run.sh")]
+        );
+        assert_eq!(
+            host_entry_candidates(port_dir, "rom/game.gba", &cfg.env.local_assets),
+            vec![
+                PathBuf::from("/data/apps/shell/rom/game.gba"),
+                PathBuf::from("/data/cache/game.gba"),
+            ]
+        );
+
+        let root_assets = vec![LocalAsset {
+            name: "gamedata".into(),
+            kind: LocalAssetKind::Dir,
+            mount: "".into(),
+            path: PathBuf::from("/media/tf2/ports/gtasa_zh"),
+            mode: Some("manual".into()),
+        }];
+        assert_eq!(
+            find_root_local_dir(&root_assets).map(|a| a.name.as_str()),
+            Some("gamedata")
+        );
+        assert_eq!(
+            host_entry_candidates(port_dir, "port.sh", &root_assets),
+            vec![
+                PathBuf::from("/data/apps/shell/port.sh"),
+                PathBuf::from("/media/tf2/ports/gtasa_zh/port.sh"),
+            ]
+        );
     }
 }

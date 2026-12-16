@@ -1,10 +1,11 @@
 //! CLI and environment parsing for `pm`.
 
 use serde::Deserialize;
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Component, Path, PathBuf};
 
 pub const DEFAULT_RUNTIME_1: &str = "/data/device/runtime/1";
+pub const MAX_LOCAL_ASSETS: usize = 8;
 
 pub const USAGE: &str = "\
 usage: pm run --dir=<dir> --entry=<relpath> --save=<save_dir> [-- <args...>]";
@@ -18,6 +19,26 @@ pub struct EngineRuntime {
     pub path: PathBuf,
 }
 
+/// Resource kind of a bound local asset slot in `GIZLET_LOCAL_ASSETS_JSON`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalAssetKind {
+    Dir,
+    File,
+}
+
+/// A bound local asset slot supplied by Gizlet OS via `GIZLET_LOCAL_ASSETS_JSON`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct LocalAsset {
+    pub name: String,
+    pub kind: LocalAssetKind,
+    #[serde(default)]
+    pub mount: String,
+    pub path: PathBuf,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
 /// Resolved environment inputs read by `pm`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvConfig {
@@ -28,6 +49,7 @@ pub struct EnvConfig {
     pub runner_root: Option<PathBuf>,
     pub payload_root: Option<PathBuf>,
     pub runtimes: Vec<EngineRuntime>,
+    pub local_assets: Vec<LocalAsset>,
     pub lang: Option<String>,
     pub swap_ab: Option<String>,
     pub input_config: Option<PathBuf>,
@@ -234,6 +256,161 @@ pub fn parse_runtimes_json(raw: Option<&str>) -> Result<Vec<EngineRuntime>, Stri
     Ok(parsed)
 }
 
+/// Returns true when `name` matches the Schema 4/5 asset slot name grammar
+/// (`^[a-z0-9][a-z0-9._-]{0,31}$` without `..`).
+pub fn is_valid_asset_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    (1..=32).contains(&bytes.len())
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes[1..].iter().all(|&b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+        && !name.contains("..")
+}
+
+/// Validates a local asset `mount` path: normalized relative POSIX path outside `.gizlet/`,
+/// or `""` (app root) for `kind == "dir"` only.
+pub fn validate_local_asset_mount(mount: &str, kind: LocalAssetKind) -> Result<(), String> {
+    if mount.is_empty() {
+        return match kind {
+            LocalAssetKind::Dir => Ok(()),
+            LocalAssetKind::File => {
+                Err("local asset with kind \"file\" requires a non-empty mount".into())
+            }
+        };
+    }
+    if mount.len() > 200 || mount.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("invalid local asset mount {mount:?}"));
+    }
+    if mount.starts_with('/') || mount.contains(['\\', '\0', ':']) {
+        return Err(format!(
+            "local asset mount {mount:?} must be a normalized relative POSIX path"
+        ));
+    }
+    for seg in mount.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!(
+                "local asset mount {mount:?} must not contain empty, '.' or '..' segments"
+            ));
+        }
+        if seg.eq_ignore_ascii_case(".gizlet") {
+            return Err(format!(
+                "local asset mount {mount:?} must not reference reserved .gizlet path"
+            ));
+        }
+    }
+    if !Path::new(mount)
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(format!(
+            "local asset mount {mount:?} contains non-normal path components"
+        ));
+    }
+    Ok(())
+}
+
+/// Returns true when two normalized relative mount paths are identical or one is an ancestor
+/// of the other (`""` is the root ancestor of every mount path).
+pub fn mounts_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || a.is_empty()
+        || b.is_empty()
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+        || a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Validates a local asset host `path` structurally (absolute, non-root, no NUL or `..`).
+pub fn validate_local_asset_path(path: &Path) -> Result<(), String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 local asset path: {}", path.display()))?;
+    if raw.is_empty() || !raw.starts_with('/') || raw.trim_end_matches('/').is_empty() {
+        return Err(format!(
+            "local asset path {raw:?} must be an absolute non-root path"
+        ));
+    }
+    if raw.contains('\0') {
+        return Err(format!("local asset path {raw:?} contains NUL byte"));
+    }
+    if raw.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "local asset path {raw:?} must not contain '..' segments"
+        ));
+    }
+    Ok(())
+}
+
+/// Container-side environment variable name for a bound asset slot:
+/// `GIZLET_ASSET_<UPPER_SNAKE_NAME>_PATH`.
+pub fn local_asset_env_var_name(asset_name: &str) -> String {
+    let upper_snake: String = asset_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("GIZLET_ASSET_{upper_snake}_PATH")
+}
+
+/// Parses and validates `GIZLET_LOCAL_ASSETS_JSON`.
+pub fn parse_local_assets_json(raw: Option<&str>) -> Result<Vec<LocalAsset>, String> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let parsed: Vec<LocalAsset> =
+        serde_json::from_str(text).map_err(|e| format!("invalid GIZLET_LOCAL_ASSETS_JSON: {e}"))?;
+    if parsed.len() > MAX_LOCAL_ASSETS {
+        return Err(format!(
+            "GIZLET_LOCAL_ASSETS_JSON allows at most {MAX_LOCAL_ASSETS} assets, got {}",
+            parsed.len()
+        ));
+    }
+    let mut seen_names = BTreeSet::new();
+    let mut seen_env_vars: BTreeMap<String, &str> = BTreeMap::new();
+    let mut seen_mounts: Vec<(&str, &str)> = Vec::with_capacity(parsed.len());
+    for asset in &parsed {
+        if !is_valid_asset_name(&asset.name) {
+            return Err(format!(
+                "GIZLET_LOCAL_ASSETS_JSON contains invalid asset name {:?}",
+                asset.name
+            ));
+        }
+        if !seen_names.insert(asset.name.as_str()) {
+            return Err(format!(
+                "GIZLET_LOCAL_ASSETS_JSON lists asset {:?} more than once",
+                asset.name
+            ));
+        }
+        let env_var = local_asset_env_var_name(&asset.name);
+        if let Some(&prev_name) = seen_env_vars.get(&env_var) {
+            return Err(format!(
+                "GIZLET_LOCAL_ASSETS_JSON assets {:?} and {:?} collide on environment variable {}",
+                prev_name, asset.name, env_var
+            ));
+        }
+        seen_env_vars.insert(env_var, asset.name.as_str());
+        validate_local_asset_mount(&asset.mount, asset.kind)
+            .map_err(|e| format!("GIZLET_LOCAL_ASSETS_JSON asset {:?}: {e}", asset.name))?;
+        validate_local_asset_path(&asset.path)
+            .map_err(|e| format!("GIZLET_LOCAL_ASSETS_JSON asset {:?}: {e}", asset.name))?;
+        for &(prev_name, prev_mount) in &seen_mounts {
+            if mounts_overlap(prev_mount, &asset.mount) {
+                return Err(format!(
+                    "GIZLET_LOCAL_ASSETS_JSON assets {:?} ({:?}) and {:?} ({:?}) have duplicate or overlapping mount paths",
+                    prev_name, prev_mount, asset.name, asset.mount
+                ));
+            }
+        }
+        seen_mounts.push((asset.name.as_str(), asset.mount.as_str()));
+    }
+    Ok(parsed)
+}
+
 fn non_empty_env(map: &HashMap<String, String>, key: &str) -> Option<String> {
     map.get(key)
         .map(|s| s.trim())
@@ -247,6 +424,8 @@ pub fn env_config_from_map(map: &HashMap<String, String>) -> Result<EnvConfig, S
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_RUNTIME_1));
     let runtimes = parse_runtimes_json(map.get("GIZLET_RUNTIMES_JSON").map(String::as_str))?;
+    let local_assets =
+        parse_local_assets_json(map.get("GIZLET_LOCAL_ASSETS_JSON").map(String::as_str))?;
     Ok(EnvConfig {
         app_id: non_empty_env(map, "GIZLET_APP_ID"),
         app_dir: non_empty_env(map, "GIZLET_APP_DIR").map(PathBuf::from),
@@ -255,6 +434,7 @@ pub fn env_config_from_map(map: &HashMap<String, String>) -> Result<EnvConfig, S
         runner_root: non_empty_env(map, "GIZLET_RUNNER_ROOT").map(PathBuf::from),
         payload_root: non_empty_env(map, "GIZLET_PAYLOAD_ROOT").map(PathBuf::from),
         runtimes,
+        local_assets,
         lang: non_empty_env(map, "GIZLET_LANG"),
         swap_ab: non_empty_env(map, "GIZLET_SWAP_AB"),
         input_config: non_empty_env(map, "GIZLET_INPUT_CONFIG").map(PathBuf::from),
@@ -550,5 +730,227 @@ cd "$GAMEDIR"
             parse_args(&s(&["run", "--help"]), env).unwrap(),
             Command::Help
         );
+    }
+
+    #[test]
+    fn parses_valid_local_assets_json_and_backwards_compatible_empty() {
+        assert!(parse_local_assets_json(None).unwrap().is_empty());
+        assert!(parse_local_assets_json(Some("")).unwrap().is_empty());
+        assert!(parse_local_assets_json(Some("   ")).unwrap().is_empty());
+        assert!(parse_local_assets_json(Some("[]")).unwrap().is_empty());
+
+        let root_json = r#"[
+            {
+                "name": "gamedata",
+                "kind": "dir",
+                "mount": "",
+                "path": "/media/tf2/ports/GTA: San Andreas, 中文",
+                "mode": "manual",
+                "volume": "uuid:A81C-4F92"
+            }
+        ]"#;
+        let parsed = parse_local_assets_json(Some(root_json)).unwrap();
+        assert_eq!(
+            parsed,
+            vec![LocalAsset {
+                name: "gamedata".into(),
+                kind: LocalAssetKind::Dir,
+                mount: "".into(),
+                path: PathBuf::from("/media/tf2/ports/GTA: San Andreas, 中文"),
+                mode: Some("manual".into()),
+            }]
+        );
+
+        // Omitted mount defaults to "" for kind == "dir"; mode is optional.
+        let omitted_mount = r#"[{"name":"data","kind":"dir","path":"/media/tf2/ports/gtasa"}]"#;
+        let parsed_omitted = parse_local_assets_json(Some(omitted_mount)).unwrap();
+        assert_eq!(parsed_omitted[0].mount, "");
+        assert_eq!(parsed_omitted[0].mode, None);
+
+        // Non-overlapping sibling directories and files coexist cleanly.
+        let multi_json = r#"[
+            {"name":"zh-patch","kind":"dir","mount":"patches/zh","path":"/media/tf2/mods/zh","mode":"auto"},
+            {"name":"zh-tw","kind":"dir","mount":"patches/zh-tw","path":"/media/tf2/mods/zh-tw"},
+            {"name":"rom1","kind":"file","mount":"rom/disc1.bin","path":"/data/cache/disc1.bin","mode":"auto"},
+            {"name":"rom2","kind":"file","mount":"rom/disc2.bin","path":"/data/cache/disc2.bin","mode":"manual"}
+        ]"#;
+        let mut env_map = HashMap::new();
+        env_map.insert("GIZLET_LOCAL_ASSETS_JSON".into(), multi_json.into());
+        let env = env_config_from_map(&env_map).unwrap();
+        assert_eq!(env.local_assets.len(), 4);
+        assert_eq!(env.local_assets[0].kind, LocalAssetKind::Dir);
+        assert_eq!(env.local_assets[2].kind, LocalAssetKind::File);
+        assert_eq!(env.local_assets[2].mount, "rom/disc1.bin");
+    }
+
+    #[test]
+    fn rejects_invalid_local_assets_json() {
+        assert!(parse_local_assets_json(Some("not json")).is_err());
+        assert!(parse_local_assets_json(Some("{}")).is_err());
+        assert!(parse_local_assets_json(Some(
+            r#"[{"name":"x","kind":"symlink","mount":"a","path":"/media/tf2/x"}]"#
+        ))
+        .is_err());
+
+        // File kind requires non-empty mount.
+        assert!(parse_local_assets_json(Some(
+            r#"[{"name":"rom","kind":"file","mount":"","path":"/media/tf2/game.gba"}]"#
+        ))
+        .is_err());
+        assert!(parse_local_assets_json(Some(
+            r#"[{"name":"rom","kind":"file","path":"/media/tf2/game.gba"}]"#
+        ))
+        .is_err());
+
+        // Invalid names and duplicate names.
+        for bad_name in [
+            "",
+            "-bad",
+            ".bad",
+            "BadUpper",
+            "a/b",
+            "a..b",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", // 33 chars
+        ] {
+            let json = format!(
+                r#"[{{"name":"{bad_name}","kind":"dir","mount":"data","path":"/media/tf2/d"}}]"#
+            );
+            assert!(
+                parse_local_assets_json(Some(&json)).is_err(),
+                "name {bad_name:?} should fail"
+            );
+        }
+        assert!(parse_local_assets_json(Some(
+            r#"[
+                {"name":"dup","kind":"dir","mount":"a","path":"/media/tf2/a"},
+                {"name":"dup","kind":"dir","mount":"b","path":"/media/tf2/b"}
+            ]"#
+        ))
+        .is_err());
+
+        // Invalid mount paths.
+        for bad_mount in [
+            "/abs",
+            "trailing/",
+            "a//b",
+            ".",
+            "./a",
+            "..",
+            "../escape",
+            "a/../b",
+            "a\\b",
+            "a:b",
+            ".gizlet",
+            ".gizlet/meta",
+            "sub/.GIZLET/x",
+            "bad\u{0000}mount",
+            "bad\nmount",
+        ] {
+            let json = serde_json::json!([{
+                "name": "slot",
+                "kind": "dir",
+                "mount": bad_mount,
+                "path": "/media/tf2/data"
+            }])
+            .to_string();
+            assert!(
+                parse_local_assets_json(Some(&json)).is_err(),
+                "mount {bad_mount:?} should fail"
+            );
+        }
+
+        // Invalid host paths.
+        for bad_path in [
+            "",
+            "relative/path",
+            "/",
+            "///",
+            "/media/../etc",
+            "/media/tf2/\0bad",
+        ] {
+            let json = serde_json::json!([{
+                "name": "slot",
+                "kind": "dir",
+                "mount": "data",
+                "path": bad_path
+            }])
+            .to_string();
+            assert!(
+                parse_local_assets_json(Some(&json)).is_err(),
+                "path {bad_path:?} should fail"
+            );
+        }
+
+        // Exceeding MAX_LOCAL_ASSETS (8) is rejected.
+        let too_many: Vec<serde_json::Value> = (0..=MAX_LOCAL_ASSETS)
+            .map(|i| {
+                serde_json::json!({
+                    "name": format!("slot{i}"),
+                    "kind": "dir",
+                    "mount": format!("m{i}"),
+                    "path": format!("/media/tf2/d{i}")
+                })
+            })
+            .collect();
+        let json = serde_json::Value::Array(too_many).to_string();
+        assert!(parse_local_assets_json(Some(&json)).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_and_overlapping_local_asset_mounts() {
+        let overlapping_pairs = [
+            ("", ""),
+            ("", "patches/zh"),
+            ("patches/zh", ""),
+            ("patches/zh", "patches/zh"),
+            ("patches", "patches/zh"),
+            ("patches/zh", "patches"),
+            ("rom", "rom/game.gba"),
+            ("rom/game.gba", "rom"),
+        ];
+        for (m1, m2) in overlapping_pairs {
+            assert!(
+                mounts_overlap(m1, m2),
+                "expected ({m1:?}, {m2:?}) to overlap"
+            );
+            let k2 = if m2.ends_with(".gba") { "file" } else { "dir" };
+            let k1 = if m1.ends_with(".gba") { "file" } else { "dir" };
+            let json = serde_json::json!([
+                {"name": "first", "kind": k1, "mount": m1, "path": "/media/tf2/a"},
+                {"name": "second", "kind": k2, "mount": m2, "path": "/media/tf2/b"}
+            ])
+            .to_string();
+            assert!(
+                parse_local_assets_json(Some(&json)).is_err(),
+                "pair ({m1:?}, {m2:?}) should be rejected"
+            );
+        }
+
+        for (m1, m2) in [
+            ("patches/zh", "patches/zh-tw"),
+            ("data", "data2"),
+            ("rom/a.gba", "rom/b.gba"),
+        ] {
+            assert!(
+                !mounts_overlap(m1, m2),
+                "expected ({m1:?}, {m2:?}) NOT to overlap"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_normalized_env_var_name_collisions() {
+        for (a, b) in [("zh-patch", "zh_patch"), ("zh.patch", "zh-patch")] {
+            let json = serde_json::json!([
+                {"name": a, "kind": "dir", "mount": "patches/a", "path": "/media/tf2/a"},
+                {"name": b, "kind": "dir", "mount": "patches/b", "path": "/media/tf2/b"}
+            ])
+            .to_string();
+            let err = parse_local_assets_json(Some(&json)).unwrap_err();
+            assert!(
+                err.contains("GIZLET_ASSET_ZH_PATCH_PATH"),
+                "expected env var collision error for ({a:?}, {b:?}), got: {err}"
+            );
+        }
     }
 }
