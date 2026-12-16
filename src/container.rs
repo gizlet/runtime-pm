@@ -22,11 +22,12 @@ mod linux {
         plan_host_socket_binds, plan_socket_bind_mount, VfsMountFlags, CONTAINER_COW_PRELOAD,
         CONTAINER_PM_LIBS_DIR, CONTAINER_RUNTIMES_DIR, CONTAINER_RUNTIME_1,
     };
+    use std::collections::BTreeSet;
     use std::ffi::CString;
     use std::fs::{self, File};
     use std::io::{self, Write};
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
     use std::path::{Component, Path, PathBuf};
     use std::process::Command as ProcessCommand;
     use std::time::{Duration, Instant};
@@ -819,11 +820,33 @@ mod linux {
     /// symlinks pointing into the read-only bind mount at `container_ro_root`.
     /// Used only as an `EINVAL` fallback when the kernel rejects `src_root`'s filesystem
     /// (such as `vfat` or `exfat` on stock TF2 cards) as an OverlayFS lowerdir.
+    ///
+    /// Performs full traversal with ancestor `(dev, ino)` cycle protection and bounded
+    /// total entry count, failing explicitly rather than silently omitting deep files.
     fn populate_local_symlink_view(
         src_root: &Path,
         view_dir: &Path,
         container_ro_root: &str,
     ) -> Result<(), String> {
+        populate_local_symlink_view_with_limit(
+            src_root,
+            view_dir,
+            container_ro_root,
+            LOCAL_VIEW_MAX_ENTRIES,
+        )
+    }
+
+    fn populate_local_symlink_view_with_limit(
+        src_root: &Path,
+        view_dir: &Path,
+        container_ro_root: &str,
+        max_entries: usize,
+    ) -> Result<(), String> {
+        enum WalkFrame {
+            Enter(PathBuf, (u64, u64)),
+            Exit((u64, u64)),
+        }
+
         let root_meta = fs::symlink_metadata(src_root)
             .map_err(|e| format!("stat {}: {e}", src_root.display()))?;
         let root_mode = (root_meta.permissions().mode() | 0o700) & 0o0777;
@@ -832,52 +855,71 @@ mod linux {
             .map_err(|e| format!("chmod {}: {e}", view_dir.display()))?;
 
         let container_root_path = Path::new(container_ro_root);
-        let mut stack: Vec<(PathBuf, usize)> = vec![(PathBuf::new(), 0)];
+        let root_key = (root_meta.dev(), root_meta.ino());
+        let mut active_ancestors: BTreeSet<(u64, u64)> = BTreeSet::new();
+        let mut stack: Vec<WalkFrame> = vec![WalkFrame::Enter(PathBuf::new(), root_key)];
         let mut total_entries: usize = 0;
 
-        while let Some((rel_dir, depth)) = stack.pop() {
-            if depth >= USERNS_LOCAL_MAX_DEPTH {
-                continue;
-            }
-            let src_dir = if rel_dir.as_os_str().is_empty() {
-                src_root.to_path_buf()
-            } else {
-                src_root.join(&rel_dir)
-            };
-            let read_dir = fs::read_dir(&src_dir)
-                .map_err(|e| format!("read_dir {}: {e}", src_dir.display()))?;
-            for entry_res in read_dir {
-                let entry =
-                    entry_res.map_err(|e| format!("read_dir entry {}: {e}", src_dir.display()))?;
-                let Ok(ft) = entry.file_type() else {
-                    continue;
-                };
-                total_entries += 1;
-                if total_entries > LOCAL_VIEW_MAX_ENTRIES {
-                    return Err(format!(
-                        "local asset {} exceeds {LOCAL_VIEW_MAX_ENTRIES} entries for non-overlay filesystem fallback",
-                        src_root.display()
-                    ));
+        while let Some(frame) = stack.pop() {
+            match frame {
+                WalkFrame::Exit(key) => {
+                    active_ancestors.remove(&key);
                 }
-                let rel_path = rel_dir.join(entry.file_name());
-                let dst_path = view_dir.join(&rel_path);
-                if ft.is_dir() {
-                    fs::create_dir(&dst_path)
-                        .map_err(|e| format!("mkdir {}: {e}", dst_path.display()))?;
-                    if let Ok(src_meta) = fs::symlink_metadata(entry.path()) {
-                        let mode = (src_meta.permissions().mode() | 0o700) & 0o0777;
-                        let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode));
+                WalkFrame::Enter(rel_dir, dir_key) => {
+                    active_ancestors.insert(dir_key);
+                    stack.push(WalkFrame::Exit(dir_key));
+
+                    let src_dir = if rel_dir.as_os_str().is_empty() {
+                        src_root.to_path_buf()
+                    } else {
+                        src_root.join(&rel_dir)
+                    };
+                    let read_dir = fs::read_dir(&src_dir)
+                        .map_err(|e| format!("read_dir {}: {e}", src_dir.display()))?;
+                    for entry_res in read_dir {
+                        let entry = entry_res
+                            .map_err(|e| format!("read_dir entry {}: {e}", src_dir.display()))?;
+                        let entry_path = entry.path();
+                        let ft = entry
+                            .file_type()
+                            .map_err(|e| format!("file_type {}: {e}", entry_path.display()))?;
+                        total_entries += 1;
+                        if total_entries > max_entries {
+                            return Err(format!(
+                                "local asset {} exceeds {max_entries} entries for non-overlay filesystem fallback",
+                                src_root.display()
+                            ));
+                        }
+                        let rel_path = rel_dir.join(entry.file_name());
+                        let dst_path = view_dir.join(&rel_path);
+                        if ft.is_dir() {
+                            let src_meta = fs::symlink_metadata(&entry_path)
+                                .map_err(|e| format!("stat {}: {e}", entry_path.display()))?;
+                            let child_key = (src_meta.dev(), src_meta.ino());
+                            if active_ancestors.contains(&child_key) {
+                                return Err(format!(
+                                    "local asset {} contains a directory cycle at {}",
+                                    src_root.display(),
+                                    entry_path.display()
+                                ));
+                            }
+                            fs::create_dir(&dst_path)
+                                .map_err(|e| format!("mkdir {}: {e}", dst_path.display()))?;
+                            let mode = (src_meta.permissions().mode() | 0o700) & 0o0777;
+                            let _ =
+                                fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode));
+                            stack.push(WalkFrame::Enter(rel_path, child_key));
+                        } else if ft.is_file() {
+                            let target = container_root_path.join(&rel_path);
+                            std::os::unix::fs::symlink(&target, &dst_path).map_err(|e| {
+                                format!(
+                                    "symlink {} -> {}: {e}",
+                                    dst_path.display(),
+                                    target.display()
+                                )
+                            })?;
+                        }
                     }
-                    stack.push((rel_path, depth + 1));
-                } else if ft.is_file() {
-                    let target = container_root_path.join(&rel_path);
-                    std::os::unix::fs::symlink(&target, &dst_path).map_err(|e| {
-                        format!(
-                            "symlink {} -> {}: {e}",
-                            dst_path.display(),
-                            target.display()
-                        )
-                    })?;
                 }
             }
         }
@@ -2313,6 +2355,42 @@ mod linux {
                 PathBuf::from("/run/pm/local-assets/gamedata/assets/Fonts/font.ttf")
             );
             assert!(view.join("bad_link").symlink_metadata().is_err());
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn populate_local_symlink_view_preserves_deep_trees_and_enforces_entry_limit() {
+            let root =
+                std::env::temp_dir().join(format!("pm-local-deep-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let src = root.join("src_deep");
+            let view = root.join("view_deep");
+
+            let mut rel = PathBuf::new();
+            for i in 0..40 {
+                rel.push(format!("d{i:02}"));
+            }
+            fs::create_dir_all(src.join(&rel)).unwrap();
+            let deep_file_rel = rel.join("deep.cfg");
+            fs::write(src.join(&deep_file_rel), b"deep-value\n").unwrap();
+
+            populate_local_symlink_view(&src, &view, "/run/pm/local-assets/gamedata").unwrap();
+            assert_eq!(
+                fs::read_link(view.join(&deep_file_rel)).unwrap(),
+                Path::new("/run/pm/local-assets/gamedata").join(&deep_file_rel)
+            );
+
+            // Exceeding max_entries fails explicitly instead of silently omitting entries.
+            let view_limited = root.join("view_limited");
+            let err = populate_local_symlink_view_with_limit(
+                &src,
+                &view_limited,
+                "/run/pm/local-assets/gamedata",
+                10,
+            )
+            .unwrap_err();
+            assert!(err.contains("exceeds 10 entries"), "unexpected error: {err}");
 
             let _ = fs::remove_dir_all(&root);
         }

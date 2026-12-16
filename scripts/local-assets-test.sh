@@ -432,6 +432,16 @@ set -eu
 
 [ "$(cat "$GAMEDIR/override.txt")" = "shell-wins-over-fallback" ]
 [ "$(cat "$GAMEDIR/assets/Fonts/GTALICENSE-REGULAR.TTF")" = "fallback-font-ok" ]
+deep_rel="deep"
+i=1
+while [ "$i" -le 36 ]; do
+    deep_rel="$deep_rel/d$i"
+    i=$((i + 1))
+done
+[ "$(cat "$GAMEDIR/$deep_rel/nested.txt")" = "deep-fallback-ok" ] || {
+    echo "missing >32-level deep file in fallback view" >&2
+    exit 1
+}
 [ -f "/run/pm/local-assets/gamedata/assets/sub/config.cfg" ] || {
     echo "expected EINVAL fallback mount at /run/pm/local-assets/gamedata" >&2
     exit 1
@@ -599,6 +609,14 @@ if [ "$(id -u)" -eq 0 ] && [ "$(tr -s ' \t\n' ' ' < /proc/self/uid_map | sed 's/
     ovl_m1=$work/ovl_m1
     ovl_m2=$work/ovl_m2
     mkdir -p "$ovl_src/assets/Fonts" "$ovl_src/assets/sub" "$ovl_empty1" "$ovl_empty2" "$ovl_m1" "$ovl_m2"
+    deep_dir=$ovl_src/deep
+    i=1
+    while [ "$i" -le 36 ]; do
+        deep_dir=$deep_dir/d$i
+        i=$((i + 1))
+    done
+    mkdir -p "$deep_dir"
+    printf 'deep-fallback-ok\n' > "$deep_dir/nested.txt"
     printf 'ovl-stale\n' > "$ovl_src/override.txt"
     printf 'fallback-font-ok\n' > "$ovl_src/assets/Fonts/GTALICENSE-REGULAR.TTF"
     printf 'orig-fallback-cfg\n' > "$ovl_src/assets/sub/config.cfg"
@@ -625,6 +643,14 @@ if [ "$(id -u)" -eq 0 ] && command -v mkfs.vfat >/dev/null 2>&1; then
     if mount -t vfat -o loop,nosuid,nodev,noexec,noatime,fmask=0022,dmask=0022,utf8 "$vfat_img" "$vfat_mnt" 2>/dev/null; then
         mounted_vfat=$vfat_mnt
         mkdir -p "$vfat_mnt/ports/gtasa/assets/Fonts" "$vfat_mnt/ports/gtasa/assets/sub"
+        deep_dir=$vfat_mnt/ports/gtasa/deep
+        i=1
+        while [ "$i" -le 36 ]; do
+            deep_dir=$deep_dir/d$i
+            i=$((i + 1))
+        done
+        mkdir -p "$deep_dir"
+        printf 'deep-fallback-ok\n' > "$deep_dir/nested.txt"
         printf 'vfat-stale\n' > "$vfat_mnt/ports/gtasa/override.txt"
         printf 'fallback-font-ok\n' > "$vfat_mnt/ports/gtasa/assets/Fonts/GTALICENSE-REGULAR.TTF"
         printf 'orig-fallback-cfg\n' > "$vfat_mnt/ports/gtasa/assets/sub/config.cfg"
