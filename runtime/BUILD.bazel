@@ -102,3 +102,23 @@ pm_vm_test(
     mem = 4096,
     root = ":build-root",
 )
+
+pm_vm_test(
+    name = "local_assets_test",
+    size = "small",
+    timeout = "moderate",
+    src = "//:scripts/local-assets-test.sh",
+    cpus = 4,
+    data = [
+        ":pm",
+        ":rt1-fixture",
+        ":runtime.sqfs",
+    ],
+    guest_args = [
+        "$(rootpath :pm)",
+        "$(rootpath :runtime.sqfs)",
+        "$(rootpath :rt1-fixture)",
+    ],
+    mem = 4096,
+    root = ":build-root",
+)

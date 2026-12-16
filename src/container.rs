@@ -13,10 +13,12 @@ pub use linux::run_container;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use crate::cli::{derive_port_aliases, is_safe_segment, RunConfig};
+    use crate::cli::{derive_port_aliases, is_safe_segment, LocalAsset, LocalAssetKind, RunConfig};
     use crate::runtime::{
-        build_container_env, build_overlay_options, collect_mount_subtree, container_entry,
-        container_gamedir, format_id_map, is_image_mount_name, is_initial_uid_map,
+        build_container_env, build_gamedir_overlay_lowers, build_nested_overlay_lowers,
+        build_overlay_options, collect_mount_subtree, container_entry, container_gamedir,
+        find_root_local_dir, format_id_map, host_entry_candidates, is_image_mount_name,
+        is_initial_uid_map, local_asset_overlay_dirs, local_asset_ro_view_container,
         plan_host_socket_binds, plan_socket_bind_mount, VfsMountFlags, CONTAINER_COW_PRELOAD,
         CONTAINER_PM_LIBS_DIR, CONTAINER_RUNTIMES_DIR, CONTAINER_RUNTIME_1,
     };
@@ -25,13 +27,16 @@ mod linux {
     use std::io::{self, Write};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
     use std::process::Command as ProcessCommand;
     use std::time::{Duration, Instant};
 
     const MS_NOSYMFOLLOW_FLAG: libc::c_ulong = 256;
     const USERNS_LOWER_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
     const USERNS_LOWER_MAX_ALLOC_BYTES: u64 = 32 * 1024 * 1024;
+    const USERNS_LOCAL_MAX_DIRS: usize = 4096;
+    const USERNS_LOCAL_MAX_DEPTH: usize = 32;
+    const LOCAL_VIEW_MAX_ENTRIES: usize = 65536;
 
     struct SignalMonitor {
         sfd: libc::c_int,
@@ -136,6 +141,13 @@ mod linux {
             matches!(
                 self,
                 Self::Os { err, .. } if err.raw_os_error() == Some(libc::ENOENT)
+            )
+        }
+
+        fn is_invalid(&self) -> bool {
+            matches!(
+                self,
+                Self::Os { err, .. } if err.raw_os_error() == Some(libc::EINVAL)
             )
         }
 
@@ -299,6 +311,24 @@ mod linux {
             }
         }
         Ok(())
+    }
+
+    fn remount_ro_prefer_nosymfollow(
+        target: &Path,
+        base_extra_flags: libc::c_ulong,
+        in_userns: bool,
+    ) -> Result<(), String> {
+        if remount_ro(
+            target,
+            base_extra_flags | MS_NOSYMFOLLOW_FLAG,
+            in_userns,
+            false,
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        remount_ro(target, base_extra_flags, in_userns, false)
     }
 
     fn bind_ro(
@@ -643,6 +673,442 @@ mod linux {
                         src_path.display(),
                         dst_path.display()
                     ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Mirrors only the directory hierarchy of a read-only local asset directory into a
+    /// userns-owned `tmpfs` lower layer (`dst_root`), without copying any file data.
+    ///
+    /// This lets unprivileged OverlayFS create new files and `libpm_cow.so` copy up files
+    /// inside subdirectories originating from an unmapped host `local_dir` (e.g. TF2)
+    /// while never copying gigabytes of assets and never shadowing non-directory entries
+    /// (files or symlinks) present in `higher_root`.
+    fn stage_userns_dir_skeleton(
+        src_root: &Path,
+        higher_root: Option<&Path>,
+        dst_root: &Path,
+    ) -> Result<(), String> {
+        let root_meta = fs::symlink_metadata(src_root)
+            .map_err(|e| format!("stat {}: {e}", src_root.display()))?;
+        if higher_root.is_none() {
+            let root_mode = (root_meta.permissions().mode() | 0o700) & 0o0777;
+            fs::set_permissions(dst_root, fs::Permissions::from_mode(root_mode))
+                .map_err(|e| format!("chmod {}: {e}", dst_root.display()))?;
+        }
+
+        let mut dir_stack: Vec<(PathBuf, usize)> = vec![(PathBuf::new(), 0)];
+        let mut created_dirs: usize = 0;
+        while let Some((rel_dir, depth)) = dir_stack.pop() {
+            if depth >= USERNS_LOCAL_MAX_DEPTH {
+                continue;
+            }
+            let src_dir = if rel_dir.as_os_str().is_empty() {
+                src_root.to_path_buf()
+            } else {
+                src_root.join(&rel_dir)
+            };
+            let read_dir = match fs::read_dir(&src_dir) {
+                Ok(rd) => rd,
+                Err(e) if depth > 0 && e.kind() == io::ErrorKind::PermissionDenied => continue,
+                Err(e) => return Err(format!("read_dir {}: {e}", src_dir.display())),
+            };
+            for entry_res in read_dir {
+                let entry = match entry_res {
+                    Ok(ent) => ent,
+                    Err(e) if depth > 0 && e.kind() == io::ErrorKind::PermissionDenied => continue,
+                    Err(e) => return Err(format!("read_dir entry {}: {e}", src_dir.display())),
+                };
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() {
+                    continue;
+                }
+                let rel_path = rel_dir.join(entry.file_name());
+                if let Some(higher) = higher_root {
+                    if let Ok(higher_meta) = fs::symlink_metadata(higher.join(&rel_path)) {
+                        if !higher_meta.file_type().is_dir() {
+                            continue;
+                        }
+                    }
+                }
+                let dst_path = dst_root.join(&rel_path);
+                match fs::symlink_metadata(&dst_path) {
+                    Ok(dst_meta) => {
+                        if dst_meta.file_type().is_dir() {
+                            dir_stack.push((rel_path, depth + 1));
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        if created_dirs >= USERNS_LOCAL_MAX_DIRS {
+                            return Ok(());
+                        }
+                        match fs::create_dir(&dst_path) {
+                            Ok(()) => {
+                                created_dirs += 1;
+                                if let Ok(src_meta) = fs::symlink_metadata(entry.path()) {
+                                    let mode = (src_meta.permissions().mode() | 0o700) & 0o0777;
+                                    let _ = fs::set_permissions(
+                                        &dst_path,
+                                        fs::Permissions::from_mode(mode),
+                                    );
+                                }
+                                dir_stack.push((rel_path, depth + 1));
+                            }
+                            Err(e) if e.raw_os_error() == Some(libc::ENOSPC) => return Ok(()),
+                            Err(e) => return Err(format!("mkdir {}: {e}", dst_path.display())),
+                        }
+                    }
+                    Err(e) => return Err(format!("stat {}: {e}", dst_path.display())),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Walks `rel` under `root` without following any symlinks, creating missing directories
+    /// and rejecting any symlink or non-directory component.
+    fn ensure_real_dir_chain(root: &Path, rel: &Path) -> Result<PathBuf, String> {
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(format!(
+                    "unsafe non-normal component in relative path {}",
+                    rel.display()
+                ));
+            };
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "mount path {} traverses non-directory or symlink",
+                        cur.display()
+                    ));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&cur).map_err(|e| format!("mkdir {}: {e}", cur.display()))?;
+                }
+                Err(e) => return Err(format!("stat {}: {e}", cur.display())),
+            }
+        }
+        Ok(cur)
+    }
+
+    /// Returns `Some(root.join(rel))` only when every component of `rel` under `root`
+    /// already exists as a real directory (no symlinks).
+    fn existing_real_subdir(root: &Path, rel: &Path) -> Option<PathBuf> {
+        let mut cur = root.to_path_buf();
+        for comp in rel.components() {
+            let Component::Normal(seg) = comp else {
+                return None;
+            };
+            cur.push(seg);
+            let meta = fs::symlink_metadata(&cur).ok()?;
+            if !meta.file_type().is_dir() {
+                return None;
+            }
+        }
+        Some(cur)
+    }
+
+    /// Populates a `tmpfs` directory tree mirroring `src_root`, where regular files are
+    /// symlinks pointing into the read-only bind mount at `container_ro_root`.
+    /// Used only as an `EINVAL` fallback when the kernel rejects `src_root`'s filesystem
+    /// (such as `vfat` or `exfat` on stock TF2 cards) as an OverlayFS lowerdir.
+    fn populate_local_symlink_view(
+        src_root: &Path,
+        view_dir: &Path,
+        container_ro_root: &str,
+    ) -> Result<(), String> {
+        let root_meta = fs::symlink_metadata(src_root)
+            .map_err(|e| format!("stat {}: {e}", src_root.display()))?;
+        let root_mode = (root_meta.permissions().mode() | 0o700) & 0o0777;
+        fs::create_dir_all(view_dir).map_err(|e| format!("mkdir {}: {e}", view_dir.display()))?;
+        fs::set_permissions(view_dir, fs::Permissions::from_mode(root_mode))
+            .map_err(|e| format!("chmod {}: {e}", view_dir.display()))?;
+
+        let container_root_path = Path::new(container_ro_root);
+        let mut stack: Vec<(PathBuf, usize)> = vec![(PathBuf::new(), 0)];
+        let mut total_entries: usize = 0;
+
+        while let Some((rel_dir, depth)) = stack.pop() {
+            if depth >= USERNS_LOCAL_MAX_DEPTH {
+                continue;
+            }
+            let src_dir = if rel_dir.as_os_str().is_empty() {
+                src_root.to_path_buf()
+            } else {
+                src_root.join(&rel_dir)
+            };
+            let read_dir = fs::read_dir(&src_dir)
+                .map_err(|e| format!("read_dir {}: {e}", src_dir.display()))?;
+            for entry_res in read_dir {
+                let entry =
+                    entry_res.map_err(|e| format!("read_dir entry {}: {e}", src_dir.display()))?;
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                total_entries += 1;
+                if total_entries > LOCAL_VIEW_MAX_ENTRIES {
+                    return Err(format!(
+                        "local asset {} exceeds {LOCAL_VIEW_MAX_ENTRIES} entries for non-overlay filesystem fallback",
+                        src_root.display()
+                    ));
+                }
+                let rel_path = rel_dir.join(entry.file_name());
+                let dst_path = view_dir.join(&rel_path);
+                if ft.is_dir() {
+                    fs::create_dir(&dst_path)
+                        .map_err(|e| format!("mkdir {}: {e}", dst_path.display()))?;
+                    if let Ok(src_meta) = fs::symlink_metadata(entry.path()) {
+                        let mode = (src_meta.permissions().mode() | 0o700) & 0o0777;
+                        let _ = fs::set_permissions(&dst_path, fs::Permissions::from_mode(mode));
+                    }
+                    stack.push((rel_path, depth + 1));
+                } else if ft.is_file() {
+                    let target = container_root_path.join(&rel_path);
+                    std::os::unix::fs::symlink(&target, &dst_path).map_err(|e| {
+                        format!(
+                            "symlink {} -> {}: {e}",
+                            dst_path.display(),
+                            target.display()
+                        )
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_lazy_tmpfs(
+        slot: &mut Option<PathBuf>,
+        session_dir: &Path,
+        name: &str,
+        opts: &str,
+    ) -> Result<PathBuf, String> {
+        if let Some(existing) = slot.as_ref() {
+            return Ok(existing.clone());
+        }
+        let path = session_dir.join(name);
+        fs::create_dir_all(&path).map_err(|e| format!("mkdir {}: {e}", path.display()))?;
+        mount_call(
+            Some("tmpfs"),
+            &path,
+            Some("tmpfs"),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some(opts),
+        )?;
+        *slot = Some(path.clone());
+        Ok(path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mount_overlay_with_local_fallback(
+        target: &Path,
+        upper: &Path,
+        work: &Path,
+        prefix_lowers: &[&Path],
+        local_asset: Option<&LocalAsset>,
+        staging_root: &Path,
+        session_dir: &Path,
+        local_views_tmpfs: &mut Option<PathBuf>,
+        in_userns: bool,
+    ) -> Result<(), String> {
+        let mut lowers: Vec<&Path> = prefix_lowers.to_vec();
+        if let Some(asset) = local_asset {
+            lowers.push(asset.path.as_path());
+        }
+        let overlay_opts = build_overlay_options(&lowers, upper, work, in_userns)?;
+        match mount_call_io(
+            Some("overlay"),
+            target,
+            Some("overlay"),
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some(&overlay_opts),
+        ) {
+            Ok(()) => Ok(()),
+            Err(err) if err.is_invalid() && local_asset.is_some() => {
+                let asset = local_asset.unwrap();
+                let container_ro_path = local_asset_ro_view_container(&asset.name);
+                let host_ro_target = staging_root.join(container_ro_path.trim_start_matches('/'));
+                fs::create_dir_all(&host_ro_target)
+                    .map_err(|e| format!("mkdir {}: {e}", host_ro_target.display()))?;
+                mount_bind_path(&asset.path, &host_ro_target, true)?;
+                remount_ro_prefer_nosymfollow(
+                    &host_ro_target,
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    in_userns,
+                )?;
+
+                let views_root = ensure_lazy_tmpfs(
+                    local_views_tmpfs,
+                    session_dir,
+                    "local-views",
+                    "mode=0755,size=32m",
+                )?;
+                let view_dir = views_root.join(&asset.name);
+                populate_local_symlink_view(&asset.path, &view_dir, &container_ro_path)?;
+
+                let mut fallback_lowers: Vec<&Path> = prefix_lowers.to_vec();
+                fallback_lowers.push(view_dir.as_path());
+                let fallback_opts =
+                    build_overlay_options(&fallback_lowers, upper, work, in_userns)?;
+                mount_call_io(
+                    Some("overlay"),
+                    target,
+                    Some("overlay"),
+                    libc::MS_NOSUID | libc::MS_NODEV,
+                    Some(&fallback_opts),
+                )
+                .map_err(|fallback_err| {
+                    format!(
+                        "{}; fallback overlay via {} failed: {}",
+                        err.into_string(),
+                        view_dir.display(),
+                        fallback_err.into_string()
+                    )
+                })
+            }
+            Err(err) => Err(err.into_string()),
+        }
+    }
+
+    fn prepare_nested_overlay_save_dirs(
+        save_dir: &Path,
+        asset_name: &str,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        let (expected_upper, expected_work) = local_asset_overlay_dirs(save_dir, asset_name);
+        let local_assets_root = ensure_real_dir_chain(save_dir, Path::new("local-assets"))?;
+        let asset_root = ensure_real_dir_chain(&local_assets_root, Path::new(asset_name))?;
+        let upper = ensure_real_dir_chain(&asset_root, Path::new("upper"))?;
+        let work = asset_root.join("work");
+        debug_assert_eq!(upper, expected_upper);
+        debug_assert_eq!(work, expected_work);
+        match fs::symlink_metadata(&work) {
+            Ok(meta) if meta.file_type().is_dir() => {
+                fs::remove_dir_all(&work)
+                    .map_err(|e| format!("clean workdir {}: {e}", work.display()))?;
+            }
+            Ok(_) => {
+                fs::remove_file(&work)
+                    .map_err(|e| format!("remove stale work entry {}: {e}", work.display()))?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("stat workdir {}: {e}", work.display())),
+        }
+        fs::create_dir(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
+        Ok((upper, work))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mount_non_root_local_assets(
+        cfg: &RunConfig,
+        gamedir_target: &Path,
+        staging_root: &Path,
+        session_dir: &Path,
+        local_lower_rw_tmpfs: &mut Option<PathBuf>,
+        local_views_tmpfs: &mut Option<PathBuf>,
+        in_userns: bool,
+    ) -> Result<(), String> {
+        for asset in &cfg.env.local_assets {
+            if asset.mount.is_empty() {
+                continue;
+            }
+            let mount_rel = Path::new(&asset.mount);
+            match asset.kind {
+                LocalAssetKind::Dir => {
+                    let mount_target = ensure_real_dir_chain(gamedir_target, mount_rel)?;
+                    let (nested_upper, nested_work) =
+                        prepare_nested_overlay_save_dirs(&cfg.save, &asset.name)?;
+                    let cfg_sub = existing_real_subdir(&cfg.dir, mount_rel);
+                    if in_userns {
+                        let rw_root = ensure_lazy_tmpfs(
+                            local_lower_rw_tmpfs,
+                            session_dir,
+                            "local-lower-rw",
+                            "mode=0755,size=64m",
+                        )?;
+                        let nested_lower_rw = rw_root.join(&asset.name);
+                        fs::create_dir_all(&nested_lower_rw)
+                            .map_err(|e| format!("mkdir {}: {e}", nested_lower_rw.display()))?;
+                        if let Some(sub) = cfg_sub.as_deref() {
+                            stage_userns_lower_layer(sub, &nested_lower_rw)?;
+                            stage_userns_dir_skeleton(&asset.path, Some(sub), &nested_lower_rw)?;
+                        } else {
+                            stage_userns_dir_skeleton(&asset.path, None, &nested_lower_rw)?;
+                        }
+                        let lowers = build_nested_overlay_lowers(
+                            Some(&nested_lower_rw),
+                            cfg_sub.as_deref(),
+                            &asset.path,
+                        );
+                        mount_overlay_with_local_fallback(
+                            &mount_target,
+                            &nested_upper,
+                            &nested_work,
+                            &lowers[..lowers.len() - 1],
+                            Some(asset),
+                            staging_root,
+                            session_dir,
+                            local_views_tmpfs,
+                            true,
+                        )?;
+                    } else {
+                        let lowers =
+                            build_nested_overlay_lowers(None, cfg_sub.as_deref(), &asset.path);
+                        mount_overlay_with_local_fallback(
+                            &mount_target,
+                            &nested_upper,
+                            &nested_work,
+                            &lowers[..lowers.len() - 1],
+                            Some(asset),
+                            staging_root,
+                            session_dir,
+                            local_views_tmpfs,
+                            false,
+                        )?;
+                    }
+                }
+                LocalAssetKind::File => {
+                    let parent_rel = mount_rel.parent().unwrap_or_else(|| Path::new(""));
+                    let file_name = mount_rel.file_name().ok_or_else(|| {
+                        format!(
+                            "local file asset {:?} mount {:?} lacks filename",
+                            asset.name, asset.mount
+                        )
+                    })?;
+                    let parent_dir = ensure_real_dir_chain(gamedir_target, parent_rel)?;
+                    let file_target = parent_dir.join(file_name);
+                    match fs::symlink_metadata(&file_target) {
+                        Ok(meta) if meta.file_type().is_file() => {}
+                        Ok(_) => {
+                            return Err(format!(
+                                "local file asset {:?} target {} is not a regular file",
+                                asset.name,
+                                file_target.display()
+                            ));
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&file_target)
+                                .map_err(|e| {
+                                    format!("create placeholder {}: {e}", file_target.display())
+                                })?;
+                        }
+                        Err(e) => return Err(format!("stat {}: {e}", file_target.display())),
+                    }
+                    mount_bind_path(&asset.path, &file_target, false)?;
+                    remount_ro_prefer_nosymfollow(
+                        &file_target,
+                        libc::MS_NOSUID | libc::MS_NODEV,
+                        in_userns,
+                    )?;
                 }
             }
         }
@@ -1176,10 +1642,13 @@ mod linux {
         let gamedir_target = staging_root.join(gamedir_rel.trim_start_matches('/'));
         fs::create_dir_all(&gamedir_target)
             .map_err(|e| format!("mkdir {}: {e}", gamedir_target.display()))?;
-        let overlay_opts = if in_userns {
-            let session_dir = staging_root
-                .parent()
-                .ok_or_else(|| "staging_root lacks session parent".to_string())?;
+        let session_dir = staging_root
+            .parent()
+            .ok_or_else(|| "staging_root lacks session parent".to_string())?;
+        let root_local_dir = find_root_local_dir(&cfg.env.local_assets);
+        let mut local_lower_rw_tmpfs: Option<PathBuf> = None;
+        let mut local_views_tmpfs: Option<PathBuf> = None;
+        if in_userns {
             let lower_rw = session_dir.join("lower-rw");
             fs::create_dir_all(&lower_rw)
                 .map_err(|e| format!("mkdir {}: {e}", lower_rw.display()))?;
@@ -1191,22 +1660,71 @@ mod linux {
                 Some("mode=0755,size=64m"),
             )?;
             stage_userns_lower_layer(&cfg.dir, &lower_rw)?;
-            build_overlay_options(&[&lower_rw, &cfg.dir], &upper, &work, true)?
+            if let Some(root_asset) = root_local_dir {
+                stage_userns_dir_skeleton(&root_asset.path, Some(&cfg.dir), &lower_rw)?;
+            }
+            let lowers = build_gamedir_overlay_lowers(
+                Some(&lower_rw),
+                &cfg.dir,
+                root_local_dir.map(|a| a.path.as_path()),
+            );
+            let prefix_len = if root_local_dir.is_some() {
+                lowers.len() - 1
+            } else {
+                lowers.len()
+            };
+            mount_overlay_with_local_fallback(
+                &gamedir_target,
+                &upper,
+                &work,
+                &lowers[..prefix_len],
+                root_local_dir,
+                staging_root,
+                session_dir,
+                &mut local_views_tmpfs,
+                true,
+            )?;
         } else {
-            build_overlay_options(&[&cfg.dir], &upper, &work, false)?
-        };
-        mount_call(
-            Some("overlay"),
+            let lowers = build_gamedir_overlay_lowers(
+                None,
+                &cfg.dir,
+                root_local_dir.map(|a| a.path.as_path()),
+            );
+            let prefix_len = if root_local_dir.is_some() {
+                lowers.len() - 1
+            } else {
+                lowers.len()
+            };
+            mount_overlay_with_local_fallback(
+                &gamedir_target,
+                &upper,
+                &work,
+                &lowers[..prefix_len],
+                root_local_dir,
+                staging_root,
+                session_dir,
+                &mut local_views_tmpfs,
+                false,
+            )?;
+        }
+
+        mount_non_root_local_assets(
+            cfg,
             &gamedir_target,
-            Some("overlay"),
-            libc::MS_NOSUID | libc::MS_NODEV,
-            Some(&overlay_opts),
+            staging_root,
+            session_dir,
+            &mut local_lower_rw_tmpfs,
+            &mut local_views_tmpfs,
+            in_userns,
         )?;
 
-        let script_head = fs::read(cfg.dir.join(&cfg.entry)).ok().map(|bytes| {
-            let cap = bytes.len().min(32 * 1024);
-            String::from_utf8_lossy(&bytes[..cap]).into_owned()
-        });
+        let script_head = host_entry_candidates(&cfg.dir, &cfg.entry, &cfg.env.local_assets)
+            .into_iter()
+            .find_map(|cand| fs::read(cand).ok())
+            .map(|bytes| {
+                let cap = bytes.len().min(32 * 1024);
+                String::from_utf8_lossy(&bytes[..cap]).into_owned()
+            });
         let ports_dir = staging_root.join("pm/ports");
         for alias in derive_port_aliases(
             cfg.env.app_id.as_deref(),
@@ -1296,7 +1814,11 @@ mod linux {
         unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
     }
 
-    fn choose_staging_base(save_dir: &Path, port_dir: &Path) -> Result<PathBuf, String> {
+    fn choose_staging_base(
+        save_dir: &Path,
+        port_dir: &Path,
+        local_assets: &[LocalAsset],
+    ) -> Result<PathBuf, String> {
         let candidates = [
             PathBuf::from("/run"),
             std::env::temp_dir(),
@@ -1310,7 +1832,12 @@ mod linux {
             let Ok(canon) = fs::canonicalize(&cand) else {
                 continue;
             };
-            if canon.starts_with(save_dir) || canon.starts_with(port_dir) {
+            if canon.starts_with(save_dir)
+                || canon.starts_with(port_dir)
+                || local_assets.iter().any(|asset| {
+                    asset.kind == LocalAssetKind::Dir && canon.starts_with(&asset.path)
+                })
+            {
                 continue;
             }
             return Ok(canon);
@@ -1358,11 +1885,58 @@ mod linux {
         }
         let canon_dir = fs::canonicalize(&cfg.dir)
             .map_err(|e| format!("canonicalize {}: {e}", cfg.dir.display()))?;
-        let entry_on_host = canon_dir.join(&cfg.entry);
-        if !entry_on_host.is_file() {
+
+        let mut resolved_local_assets = Vec::with_capacity(cfg.env.local_assets.len());
+        for asset in &cfg.env.local_assets {
+            let canon = fs::canonicalize(&asset.path).map_err(|e| {
+                format!(
+                    "local asset {:?} path {}: {e}",
+                    asset.name,
+                    asset.path.display()
+                )
+            })?;
+            if canon == Path::new("/") {
+                return Err(format!(
+                    "local asset {:?} path must not resolve to '/'",
+                    asset.name
+                ));
+            }
+            let meta = fs::metadata(&canon).map_err(|e| {
+                format!(
+                    "stat local asset {:?} ({}): {e}",
+                    asset.name,
+                    canon.display()
+                )
+            })?;
+            match asset.kind {
+                LocalAssetKind::Dir if !meta.is_dir() => {
+                    return Err(format!(
+                        "local asset {:?} expects a directory, got {}",
+                        asset.name,
+                        canon.display()
+                    ));
+                }
+                LocalAssetKind::File if !meta.is_file() => {
+                    return Err(format!(
+                        "local asset {:?} expects a regular file, got {}",
+                        asset.name,
+                        canon.display()
+                    ));
+                }
+                _ => {}
+            }
+            let mut copy = asset.clone();
+            copy.path = canon;
+            resolved_local_assets.push(copy);
+        }
+
+        let entry_exists = host_entry_candidates(&canon_dir, &cfg.entry, &resolved_local_assets)
+            .into_iter()
+            .any(|cand| cand.is_file());
+        if !entry_exists {
             return Err(format!(
                 "port entry does not exist: {}",
-                entry_on_host.display()
+                canon_dir.join(&cfg.entry).display()
             ));
         }
 
@@ -1420,6 +1994,7 @@ mod linux {
         resolved_cfg.env.runtime_1 = canon_rt1.clone();
         resolved_cfg.env.runner_root = canon_runner_root;
         resolved_cfg.env.runtimes = resolved_runtimes;
+        resolved_cfg.env.local_assets = resolved_local_assets;
         resolved_cfg.env.broker = cfg
             .env
             .broker
@@ -1434,7 +2009,8 @@ mod linux {
         let host_gizlet = find_host_gizlet();
         let host_input_sh = resolve_host_gizlet_input(host_gizlet.as_deref());
 
-        let base_tmp = choose_staging_base(&canon_save, &canon_dir)?;
+        let base_tmp =
+            choose_staging_base(&canon_save, &canon_dir, &resolved_cfg.env.local_assets)?;
         let session_dir = base_tmp.join(format!("pm-session.{}", std::process::id()));
         let staging_root = session_dir.join("root");
         fs::create_dir_all(&staging_root)
@@ -1571,7 +2147,7 @@ mod linux {
             fs::create_dir_all(&save).unwrap();
             fs::create_dir_all(&port).unwrap();
 
-            let chosen = choose_staging_base(&save, &port).unwrap();
+            let chosen = choose_staging_base(&save, &port, &[]).unwrap();
             assert!(!chosen.starts_with(&save));
             assert!(!chosen.starts_with(&port));
 
@@ -1636,6 +2212,108 @@ mod linux {
             assert!(missing_err.is_err());
 
             fs::set_permissions(&deep, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn userns_dir_skeleton_mirrors_dirs_without_copying_files_or_shadowing_higher() {
+            let root =
+                std::env::temp_dir().join(format!("pm-local-skel-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let higher = root.join("higher");
+            let local_dir = root.join("local");
+            let dst = root.join("dst");
+
+            fs::create_dir_all(higher.join("shared")).unwrap();
+            fs::write(higher.join("conflict"), b"shell-file\n").unwrap();
+            std::os::unix::fs::symlink("conflict", higher.join("sym_conflict")).unwrap();
+
+            fs::create_dir_all(local_dir.join("assets/Fonts")).unwrap();
+            fs::create_dir_all(local_dir.join("conflict")).unwrap();
+            fs::create_dir_all(local_dir.join("sym_conflict")).unwrap();
+            fs::create_dir_all(local_dir.join("shared/extra")).unwrap();
+            fs::write(local_dir.join("assets/Fonts/font.ttf"), b"ttf").unwrap();
+            fs::write(local_dir.join("conflict/sub.txt"), b"shadowed").unwrap();
+            fs::write(local_dir.join("sym_conflict/sub.txt"), b"shadowed").unwrap();
+            fs::write(local_dir.join("shared/extra/data.bin"), b"data").unwrap();
+            std::os::unix::fs::symlink("assets", local_dir.join("link_dir")).unwrap();
+            fs::set_permissions(
+                local_dir.join("assets/Fonts"),
+                fs::Permissions::from_mode(0o555),
+            )
+            .unwrap();
+
+            fs::create_dir_all(&dst).unwrap();
+            stage_userns_lower_layer(&higher, &dst).unwrap();
+            stage_userns_dir_skeleton(&local_dir, Some(&higher), &dst).unwrap();
+
+            assert!(dst.join("assets/Fonts").is_dir());
+            assert_eq!(
+                fs::metadata(dst.join("assets/Fonts"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+            assert!(dst.join("shared/extra").is_dir());
+            // Zero file bytes copied from local_dir.
+            assert!(!dst.join("assets/Fonts/font.ttf").exists());
+            assert!(!dst.join("shared/extra/data.bin").exists());
+            // Higher-layer file and symlink are never shadowed by local_dir directories.
+            assert!(dst.join("conflict").is_file());
+            assert!(dst.join("sym_conflict").symlink_metadata().is_err());
+            // Symlinked directories inside local_dir are never followed.
+            assert!(dst.join("link_dir").symlink_metadata().is_err());
+
+            fs::set_permissions(
+                local_dir.join("assets/Fonts"),
+                fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn ensure_real_dir_chain_and_symlink_view_handle_paths_safely() {
+            let root =
+                std::env::temp_dir().join(format!("pm-local-chain-test-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let base = root.join("base");
+            let escape_target = root.join("escape");
+            fs::create_dir_all(&base).unwrap();
+            fs::create_dir_all(&escape_target).unwrap();
+
+            let created = ensure_real_dir_chain(&base, Path::new("patches/zh")).unwrap();
+            assert_eq!(created, base.join("patches/zh"));
+            assert_eq!(
+                existing_real_subdir(&base, Path::new("patches/zh")),
+                Some(base.join("patches/zh"))
+            );
+
+            std::os::unix::fs::symlink(&escape_target, base.join("evil")).unwrap();
+            assert!(ensure_real_dir_chain(&base, Path::new("evil/sub")).is_err());
+            assert_eq!(existing_real_subdir(&base, Path::new("evil")), None);
+            assert!(!escape_target.join("sub").exists());
+
+            fs::write(base.join("reg"), b"file").unwrap();
+            assert!(ensure_real_dir_chain(&base, Path::new("reg/sub")).is_err());
+            assert_eq!(existing_real_subdir(&base, Path::new("reg")), None);
+
+            // Symlink view fallback mirrors dirs and links files to container RO mount.
+            let src = root.join("src_local");
+            let view = root.join("view_local");
+            fs::create_dir_all(src.join("assets/Fonts")).unwrap();
+            fs::write(src.join("assets/Fonts/font.ttf"), b"font-bytes").unwrap();
+            std::os::unix::fs::symlink("/etc/passwd", src.join("bad_link")).unwrap();
+            populate_local_symlink_view(&src, &view, "/run/pm/local-assets/gamedata").unwrap();
+            assert!(view.join("assets/Fonts").is_dir());
+            assert_eq!(
+                fs::read_link(view.join("assets/Fonts/font.ttf")).unwrap(),
+                PathBuf::from("/run/pm/local-assets/gamedata/assets/Fonts/font.ttf")
+            );
+            assert!(view.join("bad_link").symlink_metadata().is_err());
+
             let _ = fs::remove_dir_all(&root);
         }
     }

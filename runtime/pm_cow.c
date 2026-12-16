@@ -40,6 +40,8 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -180,6 +182,10 @@ static ssize_t raw_write(int fd, const void *buf, size_t n) {
 
 static int raw_newfstatat(int dfd, const char *path, struct stat *st, int flags) {
     return (int)syscall(SYS_newfstatat, dfd, path, st, flags);
+}
+
+static int raw_statfs(const char *path, struct statfs *stfs) {
+    return (int)syscall(SYS_statfs, path, stfs);
 }
 
 static ssize_t raw_readlinkat(int dfd, const char *path, char *buf, size_t sz) {
@@ -599,6 +605,12 @@ static int cow_copy_up(int dirfd, const char *pathname, int follow_final,
     if (!S_ISREG(quick_st.st_mode)) {
         g_in_cow = 0;
         return 1;
+    }
+    struct statfs quick_stfs;
+    if (raw_statfs(resolved, &quick_stfs) == 0 && (quick_stfs.f_flags & ST_RDONLY) != 0) {
+        errno = EROFS;
+        g_in_cow = 0;
+        return -1;
     }
     if (quick_st.st_uid == my_uid && quick_st.st_gid == my_gid) {
         g_in_cow = 0;

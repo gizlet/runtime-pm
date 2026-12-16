@@ -6,6 +6,7 @@ exports_files([
     "LICENSE",
     "gizlet.toml",
     "upstream.env",
+    "scripts/local-assets-test.sh",
     "scripts/uinput-sock-test.sh",
 ])
 
