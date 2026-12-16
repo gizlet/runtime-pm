@@ -1757,7 +1757,7 @@ mod linux {
         mount_bind_path(&home_dir, &home_target, false)?;
 
         let has_fonts = runtime_1.join("share/fonts").is_dir();
-        let cow_preload = in_userns
+        let cow_preload = (in_userns || local_views_tmpfs.is_some())
             && staging_root
                 .join(CONTAINER_COW_PRELOAD.trim_start_matches('/'))
                 .is_file();

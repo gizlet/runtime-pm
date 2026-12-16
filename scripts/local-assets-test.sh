@@ -6,7 +6,9 @@
 #      <save>/local-assets/<name>/{upper,work}) + kind="file" RO bind mount (EROFS on write)
 #   3. Symlink-traversal resistance in <save>/upper and invalid JSON / missing path rejection
 #   4. Entrypoint provided inside a local asset slot
-#   5. Optional real vfat loop-mount test when running as root with mkfs.vfat available
+#   5. Overlay-incompatible filesystem EINVAL fallback CoW (stack-depth overlay + real vfat
+#      when mkfs.vfat is available): appending/truncating/chmodding existing config files
+#      copies up into upperdir while keeping /run/pm/local-assets/* strictly EROFS.
 set -eu
 
 [ $# -eq 3 ] || { echo "usage: $0 PM_BIN RUNTIME_SQFS RT1_TAR_OR_DIR" >&2; exit 2; }
@@ -17,10 +19,18 @@ rt1_in=$3
 
 work=$(mktemp -d "${TEST_TMPDIR:-/tmp}/pm-local-assets-test.XXXXXX")
 mounted_noexec=""
+mounted_ovl2=""
+mounted_ovl1=""
 mounted_vfat=""
 cleanup() {
     if [ -n "$mounted_vfat" ]; then
         umount "$mounted_vfat" 2>/dev/null || true
+    fi
+    if [ -n "$mounted_ovl2" ]; then
+        umount "$mounted_ovl2" 2>/dev/null || true
+    fi
+    if [ -n "$mounted_ovl1" ]; then
+        umount "$mounted_ovl1" 2>/dev/null || true
     fi
     if [ -n "$mounted_noexec" ]; then
         umount "$mounted_noexec" 2>/dev/null || true
@@ -387,6 +397,10 @@ for label, drop_uid in modes:
             {"name": "a", "kind": "dir", "mount": "", "path": local_root},
             {"name": "b", "kind": "dir", "mount": "patches/zh", "path": local_nested},
         ]),
+        json.dumps([
+            {"name": "zh-patch", "kind": "dir", "mount": "patches/a", "path": local_nested},
+            {"name": "zh_patch", "kind": "dir", "mount": "patches/b", "path": local_nested},
+        ]),
     ]:
         bad_env = dict(env1, GIZLET_LOCAL_ASSETS_JSON=bad_json)
         rb = subprocess.run(
@@ -401,47 +415,221 @@ for label, drop_uid in modes:
 print(f"local-assets-test.sh: passed all modes ({', '.join(m[0] for m in modes)})")
 PY
 
-# Optional real vfat loop-mount test when running as root with mkfs.vfat + loop support.
+# Shared runner verifying CoW semantics when pm uses the synthetic symlink fallback
+# (/run/pm/local-assets/<name>) for an overlay-incompatible local directory.
+run_fallback_cow_suite() {
+    suite_name=$1
+    local_dir=$2
+    backing_check_dir=$3
+
+    fb_port=$work/${suite_name}_port
+    mkdir -p "$fb_port"
+    printf 'shell-wins-over-fallback\n' > "$fb_port/override.txt"
+    ln -s "assets/sub/alias_target.cfg" "$fb_port/user_cfg_link"
+    cat > "$fb_port/run.sh" <<'EOF'
+#!/bin/bash
+set -eu
+
+[ "$(cat "$GAMEDIR/override.txt")" = "shell-wins-over-fallback" ]
+[ "$(cat "$GAMEDIR/assets/Fonts/GTALICENSE-REGULAR.TTF")" = "fallback-font-ok" ]
+[ -f "/run/pm/local-assets/gamedata/assets/sub/config.cfg" ] || {
+    echo "expected EINVAL fallback mount at /run/pm/local-assets/gamedata" >&2
+    exit 1
+}
+
+# Direct writes to the read-only backing mount must fail (and mountinfo must show ro).
+awk '$5 == "/run/pm/local-assets/gamedata" && ("," $6 "," ~ /,ro,/) { found=1 } END { exit !found }' /proc/self/mountinfo || {
+    echo "/run/pm/local-assets/gamedata is not mounted read-only in mountinfo" >&2
+    exit 1
+}
+ro_err=$( (printf 'corrupt' >> "/run/pm/local-assets/gamedata/assets/sub/config.cfg") 2>&1 ) && {
+    echo "RO backing mount /run/pm/local-assets/gamedata was unexpectedly writable!" >&2
+    exit 1
+}
+if grep -Eq '^[[:space:]]*0[[:space:]]+0[[:space:]]+4294967295$' /proc/self/uid_map; then
+    case "$ro_err" in
+        *"Read-only file system"*) ;;
+        *)
+            echo "expected EROFS on /run/pm/local-assets/gamedata in root mode, got: $ro_err" >&2
+            exit 1
+            ;;
+    esac
+else
+    case "$ro_err" in
+        *"Read-only file system"*|*"Permission denied"*) ;;
+        *)
+            echo "expected EROFS or EACCES on /run/pm/local-assets/gamedata in unpriv mode, got: $ro_err" >&2
+            exit 1
+            ;;
+    esac
+fi
+
+if [ "${1:-}" = "--verify-persist" ]; then
+    [ ! -L "$GAMEDIR/assets/sub/config.cfg" ] && [ -f "$GAMEDIR/assets/sub/config.cfg" ] || {
+        echo "copied-up fallback config did not persist as regular file" >&2
+        exit 1
+    }
+    grep -q "orig-fallback-cfg" "$GAMEDIR/assets/sub/config.cfg"
+    grep -q "appended-via-cow" "$GAMEDIR/assets/sub/config.cfg"
+    [ "$(cat "$GAMEDIR/assets/sub/meta.cfg")" = "META-PRE" ]
+    [ "$(stat -c %a "$GAMEDIR/assets/sub/meta.cfg")" = "640" ]
+    [ -L "$GAMEDIR/user_cfg_link" ] || { echo "user_cfg_link lost symlink type" >&2; exit 1; }
+    grep -q "via-user-link" "$GAMEDIR/assets/sub/alias_target.cfg"
+    [ "$(cat "$GAMEDIR/assets/Fonts/new_on_upper.txt")" = "written-to-upper" ]
+    exit 0
+fi
+
+# Before write, fallback file is exposed as a synthetic symlink to /run/pm/local-assets/.
+[ -L "$GAMEDIR/assets/sub/config.cfg" ] || {
+    echo "expected synthetic symlink before first CoW write" >&2
+    exit 1
+}
+
+# Appending to an existing fallback config must copy-up into upperdir cleanly.
+printf 'appended-via-cow\n' >> "$GAMEDIR/assets/sub/config.cfg"
+[ ! -L "$GAMEDIR/assets/sub/config.cfg" ] && [ -f "$GAMEDIR/assets/sub/config.cfg" ] || {
+    echo "CoW write did not replace synthetic symlink with regular file" >&2
+    exit 1
+}
+grep -q "orig-fallback-cfg" "$GAMEDIR/assets/sub/config.cfg"
+grep -q "appended-via-cow" "$GAMEDIR/assets/sub/config.cfg"
+
+# Metadata and truncation operations on fallback files must also copy-up cleanly.
+truncate -s 8 "$GAMEDIR/assets/sub/meta.cfg"
+chmod 0640 "$GAMEDIR/assets/sub/meta.cfg"
+[ ! -L "$GAMEDIR/assets/sub/meta.cfg" ] && [ -f "$GAMEDIR/assets/sub/meta.cfg" ]
+[ "$(cat "$GAMEDIR/assets/sub/meta.cfg")" = "META-PRE" ]
+[ "$(stat -c %a "$GAMEDIR/assets/sub/meta.cfg")" = "640" ]
+
+# Writing through a port symlink to a fallback file must copy-up target and preserve the port symlink.
+printf 'via-user-link\n' >> "$GAMEDIR/user_cfg_link"
+[ -L "$GAMEDIR/user_cfg_link" ] || { echo "user_cfg_link was clobbered!" >&2; exit 1; }
+[ ! -L "$GAMEDIR/assets/sub/alias_target.cfg" ] && [ -f "$GAMEDIR/assets/sub/alias_target.cfg" ]
+grep -q "alias-orig" "$GAMEDIR/assets/sub/alias_target.cfg"
+grep -q "via-user-link" "$GAMEDIR/assets/sub/alias_target.cfg"
+
+# Creating a new file in a fallback subdirectory persists to upperdir.
+printf 'written-to-upper\n' > "$GAMEDIR/assets/Fonts/new_on_upper.txt"
+EOF
+    chmod 0755 "$fb_port/run.sh"
+    chmod -R a+rX,a-w "$fb_port"
+
+    python3 - "$suite_name" "$pm_bin" "$rootfs" "$rt1" "$work" "$fb_port" "$local_dir" "$backing_check_dir" <<'PY'
+import ctypes, json, os, pathlib, subprocess, sys
+
+suite_name, pm_bin, rootfs, rt1, work, fb_port, local_dir, backing_dir = sys.argv[1:]
+uid_map = pathlib.Path("/proc/self/uid_map").read_text(encoding="utf-8").split()
+in_initial_userns = os.geteuid() == 0 and uid_map == ["0", "0", "4294967295"]
+modes = [("unpriv", 20001), ("root", None)] if in_initial_userns else [("userns", None)]
+
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+PR_SET_NO_NEW_PRIVS = 38
+
+def make_preexec(drop_uid):
+    def _fn():
+        if drop_uid is not None:
+            os.setgid(drop_uid)
+            os.setuid(drop_uid)
+            os.umask(0o007)
+            if libc.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+                err = ctypes.get_errno()
+                raise OSError(err, os.strerror(err))
+    return _fn
+
+for label, drop_uid in modes:
+    save = os.path.join(work, f"{suite_name}_save_{label}")
+    os.makedirs(save, exist_ok=True)
+    if drop_uid is not None:
+        os.chown(save, drop_uid, drop_uid)
+        os.chmod(save, 0o700)
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GIZLET_APP_ID": f"io.gizlet.{suite_name}",
+        "GIZLET_RUNTIME_1": rt1,
+        "GIZLET_RUNNER_ROOT": rootfs,
+        "GIZLET_LOCAL_ASSETS_JSON": json.dumps([
+            {
+                "name": "gamedata",
+                "kind": "dir",
+                "mount": "",
+                "path": local_dir,
+                "mode": "auto",
+            }
+        ]),
+    }
+    preexec = make_preexec(drop_uid)
+    r1 = subprocess.run(
+        [pm_bin, "run", f"--dir={fb_port}", "--entry=run.sh", f"--save={save}"],
+        env=env,
+        preexec_fn=preexec,
+    )
+    assert r1.returncode == 0, f"[{suite_name}/{label}] fallback CoW run 1 failed: {r1.returncode}"
+
+    # Verify host backing files are 100% untouched.
+    assert pathlib.Path(backing_dir, "assets/sub/config.cfg").read_text() == "orig-fallback-cfg\n"
+    assert pathlib.Path(backing_dir, "assets/sub/meta.cfg").read_text() == "META-PREFIX-EXTRA\n"
+    assert pathlib.Path(backing_dir, "assets/sub/alias_target.cfg").read_text() == "alias-orig\n"
+    assert not pathlib.Path(backing_dir, "assets/Fonts/new_on_upper.txt").exists()
+
+    # Verify upperdir persisted the copied-up files.
+    upper_cfg = pathlib.Path(save, "upper/assets/sub/config.cfg")
+    assert upper_cfg.is_file() and not upper_cfg.is_symlink()
+    assert "orig-fallback-cfg" in upper_cfg.read_text()
+    assert "appended-via-cow" in upper_cfg.read_text()
+    assert pathlib.Path(save, "upper/assets/Fonts/new_on_upper.txt").read_text() == "written-to-upper\n"
+
+    # Run 2 verifies persistence across container launches.
+    r2 = subprocess.run(
+        [pm_bin, "run", f"--dir={fb_port}", "--entry=run.sh", f"--save={save}", "--", "--verify-persist"],
+        env=env,
+        preexec_fn=preexec,
+    )
+    assert r2.returncode == 0, f"[{suite_name}/{label}] fallback CoW run 2 (persist) failed: {r2.returncode}"
+
+print(f"local-assets-test.sh: {suite_name} fallback CoW test passed ({', '.join(m[0] for m in modes)})")
+PY
+}
+
+# 5. Deterministic EINVAL fallback CoW test using a depth-2 read-only overlay mount
+#    (Linux rejects stacking a 3rd overlay with EINVAL, exercising the exact vfat/exfat fallback path).
+if [ "$(id -u)" -eq 0 ] && [ "$(tr -s ' \t\n' ' ' < /proc/self/uid_map | sed 's/^ //;s/ $//')" = "0 0 4294967295" ]; then
+    ovl_src=$work/ovl_src
+    ovl_empty1=$work/ovl_empty1
+    ovl_empty2=$work/ovl_empty2
+    ovl_m1=$work/ovl_m1
+    ovl_m2=$work/ovl_m2
+    mkdir -p "$ovl_src/assets/Fonts" "$ovl_src/assets/sub" "$ovl_empty1" "$ovl_empty2" "$ovl_m1" "$ovl_m2"
+    printf 'ovl-stale\n' > "$ovl_src/override.txt"
+    printf 'fallback-font-ok\n' > "$ovl_src/assets/Fonts/GTALICENSE-REGULAR.TTF"
+    printf 'orig-fallback-cfg\n' > "$ovl_src/assets/sub/config.cfg"
+    printf 'META-PREFIX-EXTRA\n' > "$ovl_src/assets/sub/meta.cfg"
+    printf 'alias-orig\n' > "$ovl_src/assets/sub/alias_target.cfg"
+    chmod -R a+rX,a-w "$ovl_src"
+    if mount -t overlay overlay -o "lowerdir=$ovl_src:$ovl_empty1" "$ovl_m1" 2>/dev/null; then
+        mounted_ovl1=$ovl_m1
+        if mount -t overlay overlay -o "lowerdir=$ovl_m1:$ovl_empty2" "$ovl_m2" 2>/dev/null; then
+            mounted_ovl2=$ovl_m2
+            run_fallback_cow_suite "stackdepth" "$ovl_m2" "$ovl_src"
+        fi
+    fi
+fi
+
+# 6. Real vfat loop-mount test when running as root with mkfs.vfat + loop support.
+#    16 MiB with 512B sectors and 4 sectors/cluster (~8150 clusters) satisfies dosfstools FAT16 limits.
 if [ "$(id -u)" -eq 0 ] && command -v mkfs.vfat >/dev/null 2>&1; then
     vfat_img=$work/tf2.vfat
     vfat_mnt=$work/tf2_vfat
     mkdir -p "$vfat_mnt"
-    truncate -s 4M "$vfat_img"
-    mkfs.vfat -F 16 "$vfat_img" >/dev/null
+    truncate -s 16M "$vfat_img"
+    mkfs.vfat -F 16 -S 512 -s 4 "$vfat_img" >/dev/null
     if mount -t vfat -o loop,nosuid,nodev,noexec,noatime,fmask=0022,dmask=0022,utf8 "$vfat_img" "$vfat_mnt" 2>/dev/null; then
         mounted_vfat=$vfat_mnt
-        mkdir -p "$vfat_mnt/ports/gtasa/assets/Fonts"
+        mkdir -p "$vfat_mnt/ports/gtasa/assets/Fonts" "$vfat_mnt/ports/gtasa/assets/sub"
         printf 'vfat-stale\n' > "$vfat_mnt/ports/gtasa/override.txt"
-        printf 'vfat-font-ok\n' > "$vfat_mnt/ports/gtasa/assets/Fonts/GTALICENSE-REGULAR.TTF"
-
-        vfat_port=$work/vfat_port
-        mkdir -p "$vfat_port"
-        printf 'shell-wins-over-vfat\n' > "$vfat_port/override.txt"
-        cat > "$vfat_port/run.sh" <<'EOF'
-#!/bin/bash
-set -eu
-[ "$(cat "$GAMEDIR/override.txt")" = "shell-wins-over-vfat" ]
-[ "$(cat "$GAMEDIR/assets/Fonts/GTALICENSE-REGULAR.TTF")" = "vfat-font-ok" ]
-printf 'written-to-upper\n' > "$GAMEDIR/assets/Fonts/new_on_upper.txt"
-if printf 'corrupt' >> "$GAMEDIR/assets/Fonts/GTALICENSE-REGULAR.TTF" 2>/dev/null; then
-    echo "vfat backing file was unexpectedly writable!" >&2
-    exit 1
-fi
-EOF
-        chmod 0755 "$vfat_port/run.sh"
-        chmod -R a+rX,a-w "$vfat_port"
-
-        vfat_save=$work/vfat_save
-        mkdir -p "$vfat_save"
-        GIZLET_APP_ID="io.gizlet.vfat-test" \
-        GIZLET_RUNTIME_1="$rt1" \
-        GIZLET_RUNNER_ROOT="$rootfs" \
-        GIZLET_LOCAL_ASSETS_JSON="[{\"name\":\"gamedata\",\"kind\":\"dir\",\"mount\":\"\",\"path\":\"$vfat_mnt/ports/gtasa\",\"mode\":\"auto\"}]" \
-            "$pm_bin" run --dir="$vfat_port" --entry=run.sh --save="$vfat_save"
-
-        [ "$(cat "$vfat_mnt/ports/gtasa/assets/Fonts/GTALICENSE-REGULAR.TTF")" = "vfat-font-ok" ] || fail "vfat mutated!"
-        [ ! -e "$vfat_mnt/ports/gtasa/assets/Fonts/new_on_upper.txt" ] || fail "vfat leaked upper write!"
-        [ "$(cat "$vfat_save/upper/assets/Fonts/new_on_upper.txt")" = "written-to-upper" ] || fail "vfat upper write missing"
-        echo "local-assets-test.sh: real vfat fallback test passed"
+        printf 'fallback-font-ok\n' > "$vfat_mnt/ports/gtasa/assets/Fonts/GTALICENSE-REGULAR.TTF"
+        printf 'orig-fallback-cfg\n' > "$vfat_mnt/ports/gtasa/assets/sub/config.cfg"
+        printf 'META-PREFIX-EXTRA\n' > "$vfat_mnt/ports/gtasa/assets/sub/meta.cfg"
+        printf 'alias-orig\n' > "$vfat_mnt/ports/gtasa/assets/sub/alias_target.cfg"
+        run_fallback_cow_suite "vfat" "$vfat_mnt/ports/gtasa" "$vfat_mnt/ports/gtasa"
     fi
 fi

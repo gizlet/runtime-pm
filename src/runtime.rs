@@ -2,6 +2,7 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use crate::cli::{LocalAsset, LocalAssetKind, RunConfig};
+pub use crate::cli::local_asset_env_var_name;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -135,21 +136,6 @@ pub fn local_asset_container_path(game_name: &str, mount: &str) -> String {
     } else {
         format!("{gamedir}/{mount}")
     }
-}
-
-/// Container-side environment variable name for a bound asset slot: `GIZLET_ASSET_<UPPER_SNAKE_NAME>_PATH`.
-pub fn local_asset_env_var_name(asset_name: &str) -> String {
-    let upper_snake: String = asset_name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_uppercase()
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    format!("GIZLET_ASSET_{upper_snake}_PATH")
 }
 
 /// Container-side path of the read-only bind-mount backing an overlay-incompatible local dir fallback.
@@ -330,9 +316,10 @@ pub fn build_container_env(
         );
     }
     for asset in &cfg.env.local_assets {
-        let key = local_asset_env_var_name(&asset.name);
-        env.entry(key)
-            .or_insert_with(|| local_asset_container_path(&cfg.game_name, &asset.mount));
+        env.insert(
+            local_asset_env_var_name(&asset.name),
+            local_asset_container_path(&cfg.game_name, &asset.mount),
+        );
     }
     if let Some(drv) = &cfg.env.sdl_videodriver {
         env.insert("SDL_VIDEODRIVER".into(), drv.clone());

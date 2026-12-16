@@ -49,6 +49,8 @@
 
 #define PM_PORTS_PREFIX "/pm/ports/"
 #define PM_PORTS_PREFIX_LEN 10U
+#define PM_LOCAL_ASSETS_PREFIX "/run/pm/local-assets/"
+#define PM_LOCAL_ASSETS_PREFIX_LEN 21U
 #define PM_COW_MAX_SYMLINKS 40
 #define PM_COW_COPY_CHUNK (64U * 1024U)
 #define PM_COW_STACK_CHUNK 8192U
@@ -316,13 +318,49 @@ static int resolve_base_dir(int dirfd, char *out, size_t out_sz) {
     return 0;
 }
 
+static int is_under_pm_ports(const char *resolved) {
+    return strncmp(resolved, PM_PORTS_PREFIX, PM_PORTS_PREFIX_LEN) == 0 &&
+           resolved[PM_PORTS_PREFIX_LEN] != '\0';
+}
+
+static int is_under_local_assets(const char *target) {
+    if (strncmp(target, PM_LOCAL_ASSETS_PREFIX, PM_LOCAL_ASSETS_PREFIX_LEN) != 0 ||
+        target[PM_LOCAL_ASSETS_PREFIX_LEN] == '\0') {
+        return 0;
+    }
+    const char *p = target + PM_LOCAL_ASSETS_PREFIX_LEN;
+    while (*p != '\0') {
+        while (*p == '/') {
+            p++;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        const char *seg = p;
+        while (*p != '\0' && *p != '/') {
+            p++;
+        }
+        if ((p - seg) == 2 && seg[0] == '.' && seg[1] == '.') {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 /*
  * Resolves (dirfd, pathname) canonically without touching intercepted libc
  * wrappers, tracking symlink hops safely and keeping final-component symlink
  * semantics intact when follow_final == 0.
+ *
+ * When a final symlink under /pm/ports/ points into /run/pm/local-assets/
+ * (the synthetic symlink view used for overlay-incompatible filesystems like
+ * vfat/exfat), resolution stops at the logical /pm/ports/ path and sets
+ * *is_local_fallback_out = 1 so cow_copy_up replaces the synthetic symlink
+ * with a real writable upper file without touching the read-only backing mount.
  */
 static int resolve_pm_target(int dirfd, const char *pathname, int follow_final,
-                             char *out, size_t out_sz) {
+                             char *out, size_t out_sz, int *is_local_fallback_out) {
+    *is_local_fallback_out = 0;
     if (pathname == NULL || pathname[0] == '\0' || out_sz < PATH_MAX) {
         return -1;
     }
@@ -422,6 +460,12 @@ static int resolve_pm_target(int dirfd, const char *pathname, int follow_final,
                 size_t tlen = (size_t)tlen_signed;
                 link_target[tlen] = '\0';
 
+                if (is_last && follow_final && !has_trailing_slash &&
+                    is_under_pm_ports(cur) && is_under_local_assets(link_target)) {
+                    *is_local_fallback_out = 1;
+                    break;
+                }
+
                 if (rest_len > 0) {
                     if (tlen + 1 + rest_len >= sizeof(rem)) {
                         errno = ENAMETOOLONG;
@@ -464,11 +508,6 @@ static int resolve_pm_target(int dirfd, const char *pathname, int follow_final,
     }
     memcpy(out, cur, cur_len + 1);
     return 0;
-}
-
-static int is_under_pm_ports(const char *resolved) {
-    return strncmp(resolved, PM_PORTS_PREFIX, PM_PORTS_PREFIX_LEN) == 0 &&
-           resolved[PM_PORTS_PREFIX_LEN] != '\0';
 }
 
 static int format_temp_path(const char *parent_dir, size_t parent_len,
@@ -570,7 +609,9 @@ static int cow_copy_up(int dirfd, const char *pathname, int follow_final,
     g_in_cow = 1;
 
     char resolved[PATH_MAX];
-    if (resolve_pm_target(dirfd, pathname, follow_final, resolved, sizeof(resolved)) != 0) {
+    int is_local_fallback = 0;
+    if (resolve_pm_target(dirfd, pathname, follow_final, resolved, sizeof(resolved),
+                          &is_local_fallback) != 0) {
         g_in_cow = 0;
         return 1;
     }
@@ -602,19 +643,39 @@ static int cow_copy_up(int dirfd, const char *pathname, int follow_final,
         g_in_cow = 0;
         return 1;
     }
-    if (!S_ISREG(quick_st.st_mode)) {
-        g_in_cow = 0;
-        return 1;
-    }
-    struct statfs quick_stfs;
-    if (raw_statfs(resolved, &quick_stfs) == 0 && (quick_stfs.f_flags & ST_RDONLY) != 0) {
-        errno = EROFS;
-        g_in_cow = 0;
-        return -1;
-    }
-    if (quick_st.st_uid == my_uid && quick_st.st_gid == my_gid) {
-        g_in_cow = 0;
-        return 1;
+    if (is_local_fallback) {
+        if (!S_ISLNK(quick_st.st_mode)) {
+            g_in_cow = 0;
+            return 1;
+        }
+        struct stat target_st;
+        if (raw_newfstatat(AT_FDCWD, resolved, &target_st, 0) != 0 ||
+            !S_ISREG(target_st.st_mode)) {
+            g_in_cow = 0;
+            return 1;
+        }
+        struct statfs parent_stfs;
+        if (raw_statfs(parent_dir, &parent_stfs) == 0 &&
+            (parent_stfs.f_flags & ST_RDONLY) != 0) {
+            errno = EROFS;
+            g_in_cow = 0;
+            return -1;
+        }
+    } else {
+        if (!S_ISREG(quick_st.st_mode)) {
+            g_in_cow = 0;
+            return 1;
+        }
+        struct statfs quick_stfs;
+        if (raw_statfs(resolved, &quick_stfs) == 0 && (quick_stfs.f_flags & ST_RDONLY) != 0) {
+            errno = EROFS;
+            g_in_cow = 0;
+            return -1;
+        }
+        if (quick_st.st_uid == my_uid && quick_st.st_gid == my_gid) {
+            g_in_cow = 0;
+            return 1;
+        }
     }
 
     int lock_fd = -1;
@@ -625,22 +686,61 @@ static int cow_copy_up(int dirfd, const char *pathname, int follow_final,
         return -1;
     }
 
+    struct stat lstat_st;
+    if (raw_newfstatat(AT_FDCWD, resolved, &lstat_st, AT_SYMLINK_NOFOLLOW) != 0) {
+        cow_lock_exit(lock_fd);
+        g_in_cow = 0;
+        return 1;
+    }
     struct stat st;
-    if (raw_newfstatat(AT_FDCWD, resolved, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-        cow_lock_exit(lock_fd);
-        g_in_cow = 0;
-        return 1;
-    }
-    if (!S_ISREG(st.st_mode)) {
-        cow_lock_exit(lock_fd);
-        g_in_cow = 0;
-        return 1;
-    }
-    if (st.st_uid == my_uid && st.st_gid == my_gid) {
-        /* Another thread/process completed copy-up while we waited on the lock. */
-        cow_lock_exit(lock_fd);
-        g_in_cow = 0;
-        return 0;
+    char fallback_src[PATH_MAX];
+    const char *copy_src_path = resolved;
+    int src_open_flags = O_RDONLY | O_CLOEXEC;
+    if (is_local_fallback) {
+        if (S_ISREG(lstat_st.st_mode) && lstat_st.st_uid == my_uid && lstat_st.st_gid == my_gid) {
+            /* Another thread/process already replaced the synthetic symlink while we waited. */
+            cow_lock_exit(lock_fd);
+            g_in_cow = 0;
+            return 0;
+        }
+        if (!S_ISLNK(lstat_st.st_mode)) {
+            cow_lock_exit(lock_fd);
+            g_in_cow = 0;
+            return 1;
+        }
+        ssize_t tlen = raw_readlinkat(AT_FDCWD, resolved, fallback_src, sizeof(fallback_src) - 1);
+        if (tlen <= 0 || (size_t)tlen >= sizeof(fallback_src) - 1) {
+            cow_lock_exit(lock_fd);
+            g_in_cow = 0;
+            return 1;
+        }
+        fallback_src[tlen] = '\0';
+        if (!is_under_local_assets(fallback_src)) {
+            cow_lock_exit(lock_fd);
+            g_in_cow = 0;
+            return 1;
+        }
+        if (raw_newfstatat(AT_FDCWD, fallback_src, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(st.st_mode)) {
+            cow_lock_exit(lock_fd);
+            g_in_cow = 0;
+            return 1;
+        }
+        copy_src_path = fallback_src;
+        src_open_flags |= O_NOFOLLOW;
+    } else {
+        st = lstat_st;
+        if (!S_ISREG(st.st_mode)) {
+            cow_lock_exit(lock_fd);
+            g_in_cow = 0;
+            return 1;
+        }
+        if (st.st_uid == my_uid && st.st_gid == my_gid) {
+            /* Another thread/process completed copy-up while we waited on the lock. */
+            cow_lock_exit(lock_fd);
+            g_in_cow = 0;
+            return 0;
+        }
     }
 
     uint64_t to_copy = (uint64_t)st.st_size;
@@ -653,7 +753,7 @@ static int cow_copy_up(int dirfd, const char *pathname, int follow_final,
 
     int src_fd = -1;
     if (to_copy > 0) {
-        src_fd = raw_openat(AT_FDCWD, resolved, O_RDONLY | O_CLOEXEC, 0);
+        src_fd = raw_openat(AT_FDCWD, copy_src_path, src_open_flags, 0);
         if (src_fd < 0) {
             int saved = errno;
             cow_lock_exit(lock_fd);
@@ -802,6 +902,14 @@ static int parse_fopen_write_mode(const char *mode, uint64_t *copy_limit_out) {
     return 1;
 }
 
+static int is_cow_write_errno(int err) {
+    return err == EACCES || err == EROFS;
+}
+
+static int is_cow_meta_errno(int err) {
+    return err == EACCES || err == EPERM || err == EROFS;
+}
+
 /* ---------- Intercepted libc open / fopen / metadata wrappers ---------- */
 
 int open(const char *pathname, int flags, ...) {
@@ -817,7 +925,7 @@ int open(const char *pathname, int flags, ...) {
     }
 
     int fd = has_mode ? real_fn(pathname, flags, mode) : real_fn(pathname, flags);
-    if (fd < 0 && errno == EACCES && is_open_write_attempt(flags)) {
+    if (fd < 0 && is_cow_write_errno(errno) && is_open_write_attempt(flags)) {
         int saved = errno;
         int follow = (flags & O_NOFOLLOW) ? 0 : 1;
         int cow = cow_copy_up(AT_FDCWD, pathname, follow, open_copy_limit(flags));
@@ -844,7 +952,7 @@ int open64(const char *pathname, int flags, ...) {
     }
 
     int fd = has_mode ? real_fn(pathname, flags, mode) : real_fn(pathname, flags);
-    if (fd < 0 && errno == EACCES && is_open_write_attempt(flags)) {
+    if (fd < 0 && is_cow_write_errno(errno) && is_open_write_attempt(flags)) {
         int saved = errno;
         int follow = (flags & O_NOFOLLOW) ? 0 : 1;
         int cow = cow_copy_up(AT_FDCWD, pathname, follow, open_copy_limit(flags));
@@ -871,7 +979,7 @@ int openat(int dirfd, const char *pathname, int flags, ...) {
     }
 
     int fd = has_mode ? real_fn(dirfd, pathname, flags, mode) : real_fn(dirfd, pathname, flags);
-    if (fd < 0 && errno == EACCES && is_open_write_attempt(flags)) {
+    if (fd < 0 && is_cow_write_errno(errno) && is_open_write_attempt(flags)) {
         int saved = errno;
         int follow = (flags & O_NOFOLLOW) ? 0 : 1;
         int cow = cow_copy_up(dirfd, pathname, follow, open_copy_limit(flags));
@@ -898,7 +1006,7 @@ int openat64(int dirfd, const char *pathname, int flags, ...) {
     }
 
     int fd = has_mode ? real_fn(dirfd, pathname, flags, mode) : real_fn(dirfd, pathname, flags);
-    if (fd < 0 && errno == EACCES && is_open_write_attempt(flags)) {
+    if (fd < 0 && is_cow_write_errno(errno) && is_open_write_attempt(flags)) {
         int saved = errno;
         int follow = (flags & O_NOFOLLOW) ? 0 : 1;
         int cow = cow_copy_up(dirfd, pathname, follow, open_copy_limit(flags));
@@ -916,7 +1024,7 @@ int __open_2(const char *pathname, int oflag) {
     int (*real_fn)(const char *, int);
     RESOLVE_FN(real_fn, g_real_open_2, "__open_2");
     int fd = real_fn(pathname, oflag);
-    if (fd < 0 && errno == EACCES && is_open_write_attempt(oflag)) {
+    if (fd < 0 && is_cow_write_errno(errno) && is_open_write_attempt(oflag)) {
         int saved = errno;
         int follow = (oflag & O_NOFOLLOW) ? 0 : 1;
         int cow = cow_copy_up(AT_FDCWD, pathname, follow, open_copy_limit(oflag));
@@ -934,7 +1042,7 @@ int __open64_2(const char *pathname, int oflag) {
     int (*real_fn)(const char *, int);
     RESOLVE_FN(real_fn, g_real_open64_2, "__open64_2");
     int fd = real_fn(pathname, oflag);
-    if (fd < 0 && errno == EACCES && is_open_write_attempt(oflag)) {
+    if (fd < 0 && is_cow_write_errno(errno) && is_open_write_attempt(oflag)) {
         int saved = errno;
         int follow = (oflag & O_NOFOLLOW) ? 0 : 1;
         int cow = cow_copy_up(AT_FDCWD, pathname, follow, open_copy_limit(oflag));
@@ -952,7 +1060,7 @@ int __openat_2(int dirfd, const char *pathname, int oflag) {
     int (*real_fn)(int, const char *, int);
     RESOLVE_FN(real_fn, g_real_openat_2, "__openat_2");
     int fd = real_fn(dirfd, pathname, oflag);
-    if (fd < 0 && errno == EACCES && is_open_write_attempt(oflag)) {
+    if (fd < 0 && is_cow_write_errno(errno) && is_open_write_attempt(oflag)) {
         int saved = errno;
         int follow = (oflag & O_NOFOLLOW) ? 0 : 1;
         int cow = cow_copy_up(dirfd, pathname, follow, open_copy_limit(oflag));
@@ -970,7 +1078,7 @@ int __openat64_2(int dirfd, const char *pathname, int oflag) {
     int (*real_fn)(int, const char *, int);
     RESOLVE_FN(real_fn, g_real_openat64_2, "__openat64_2");
     int fd = real_fn(dirfd, pathname, oflag);
-    if (fd < 0 && errno == EACCES && is_open_write_attempt(oflag)) {
+    if (fd < 0 && is_cow_write_errno(errno) && is_open_write_attempt(oflag)) {
         int saved = errno;
         int follow = (oflag & O_NOFOLLOW) ? 0 : 1;
         int cow = cow_copy_up(dirfd, pathname, follow, open_copy_limit(oflag));
@@ -988,7 +1096,7 @@ int creat(const char *pathname, mode_t mode) {
     int (*real_fn)(const char *, mode_t);
     RESOLVE_FN(real_fn, g_real_creat, "creat");
     int fd = real_fn(pathname, mode);
-    if (fd < 0 && errno == EACCES) {
+    if (fd < 0 && is_cow_write_errno(errno)) {
         int saved = errno;
         int cow = cow_copy_up(AT_FDCWD, pathname, 1, 0);
         if (cow == 0) {
@@ -1005,7 +1113,7 @@ int creat64(const char *pathname, mode_t mode) {
     int (*real_fn)(const char *, mode_t);
     RESOLVE_FN(real_fn, g_real_creat64, "creat64");
     int fd = real_fn(pathname, mode);
-    if (fd < 0 && errno == EACCES) {
+    if (fd < 0 && is_cow_write_errno(errno)) {
         int saved = errno;
         int cow = cow_copy_up(AT_FDCWD, pathname, 1, 0);
         if (cow == 0) {
@@ -1023,7 +1131,7 @@ FILE *fopen(const char *pathname, const char *mode) {
     RESOLVE_FN(real_fn, g_real_fopen, "fopen");
     FILE *fp = real_fn(pathname, mode);
     uint64_t limit = UINT64_MAX;
-    if (fp == NULL && errno == EACCES && parse_fopen_write_mode(mode, &limit)) {
+    if (fp == NULL && is_cow_write_errno(errno) && parse_fopen_write_mode(mode, &limit)) {
         int saved = errno;
         int cow = cow_copy_up(AT_FDCWD, pathname, 1, limit);
         if (cow == 0) {
@@ -1041,7 +1149,7 @@ FILE *fopen64(const char *pathname, const char *mode) {
     RESOLVE_FN(real_fn, g_real_fopen64, "fopen64");
     FILE *fp = real_fn(pathname, mode);
     uint64_t limit = UINT64_MAX;
-    if (fp == NULL && errno == EACCES && parse_fopen_write_mode(mode, &limit)) {
+    if (fp == NULL && is_cow_write_errno(errno) && parse_fopen_write_mode(mode, &limit)) {
         int saved = errno;
         int cow = cow_copy_up(AT_FDCWD, pathname, 1, limit);
         if (cow == 0) {
@@ -1092,7 +1200,7 @@ int chmod(const char *pathname, mode_t mode) {
     int (*real_fn)(const char *, mode_t);
     RESOLVE_FN(real_fn, g_real_chmod, "chmod");
     int rc = real_fn(pathname, mode);
-    if (rc < 0 && (errno == EACCES || errno == EPERM)) {
+    if (rc < 0 && is_cow_meta_errno(errno)) {
         int saved = errno;
         int cow = cow_copy_up(AT_FDCWD, pathname, 1, UINT64_MAX);
         if (cow == 0) {
@@ -1109,7 +1217,7 @@ int fchmodat(int dirfd, const char *pathname, mode_t mode, int flags) {
     int (*real_fn)(int, const char *, mode_t, int);
     RESOLVE_FN(real_fn, g_real_fchmodat, "fchmodat");
     int rc = real_fn(dirfd, pathname, mode, flags);
-    if (rc < 0 && (errno == EACCES || errno == EPERM)) {
+    if (rc < 0 && is_cow_meta_errno(errno)) {
         int saved = errno;
         int follow = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
         int cow = cow_copy_up(dirfd, pathname, follow, UINT64_MAX);
@@ -1127,7 +1235,7 @@ int truncate(const char *pathname, off_t length) {
     int (*real_fn)(const char *, off_t);
     RESOLVE_FN(real_fn, g_real_truncate, "truncate");
     int rc = real_fn(pathname, length);
-    if (rc < 0 && errno == EACCES && length >= 0) {
+    if (rc < 0 && is_cow_write_errno(errno) && length >= 0) {
         int saved = errno;
         int cow = cow_copy_up(AT_FDCWD, pathname, 1, (uint64_t)length);
         if (cow == 0) {
@@ -1144,7 +1252,7 @@ int truncate64(const char *pathname, off64_t length) {
     int (*real_fn)(const char *, off64_t);
     RESOLVE_FN(real_fn, g_real_truncate64, "truncate64");
     int rc = real_fn(pathname, length);
-    if (rc < 0 && errno == EACCES && length >= 0) {
+    if (rc < 0 && is_cow_write_errno(errno) && length >= 0) {
         int saved = errno;
         int cow = cow_copy_up(AT_FDCWD, pathname, 1, (uint64_t)length);
         if (cow == 0) {
@@ -1161,7 +1269,7 @@ int utimensat(int dirfd, const char *pathname, const struct timespec times[2], i
     int (*real_fn)(int, const char *, const struct timespec[2], int);
     RESOLVE_FN(real_fn, g_real_utimensat, "utimensat");
     int rc = real_fn(dirfd, pathname, times, flags);
-    if (rc < 0 && (errno == EACCES || errno == EPERM)) {
+    if (rc < 0 && is_cow_meta_errno(errno)) {
         int saved = errno;
         int follow = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
         int cow = cow_copy_up(dirfd, pathname, follow, UINT64_MAX);
@@ -1179,7 +1287,7 @@ int utimes(const char *filename, const struct timeval times[2]) {
     int (*real_fn)(const char *, const struct timeval[2]);
     RESOLVE_FN(real_fn, g_real_utimes, "utimes");
     int rc = real_fn(filename, times);
-    if (rc < 0 && (errno == EACCES || errno == EPERM)) {
+    if (rc < 0 && is_cow_meta_errno(errno)) {
         int saved = errno;
         int cow = cow_copy_up(AT_FDCWD, filename, 1, UINT64_MAX);
         if (cow == 0) {
@@ -1196,7 +1304,7 @@ int utime(const char *filename, const struct utimbuf *times) {
     int (*real_fn)(const char *, const struct utimbuf *);
     RESOLVE_FN(real_fn, g_real_utime, "utime");
     int rc = real_fn(filename, times);
-    if (rc < 0 && (errno == EACCES || errno == EPERM)) {
+    if (rc < 0 && is_cow_meta_errno(errno)) {
         int saved = errno;
         int cow = cow_copy_up(AT_FDCWD, filename, 1, UINT64_MAX);
         if (cow == 0) {

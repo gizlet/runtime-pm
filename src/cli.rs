@@ -1,7 +1,7 @@
 //! CLI and environment parsing for `pm`.
 
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 pub const DEFAULT_RUNTIME_1: &str = "/data/device/runtime/1";
@@ -341,6 +341,22 @@ pub fn validate_local_asset_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Container-side environment variable name for a bound asset slot:
+/// `GIZLET_ASSET_<UPPER_SNAKE_NAME>_PATH`.
+pub fn local_asset_env_var_name(asset_name: &str) -> String {
+    let upper_snake: String = asset_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!("GIZLET_ASSET_{upper_snake}_PATH")
+}
+
 /// Parses and validates `GIZLET_LOCAL_ASSETS_JSON`.
 pub fn parse_local_assets_json(raw: Option<&str>) -> Result<Vec<LocalAsset>, String> {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -355,6 +371,7 @@ pub fn parse_local_assets_json(raw: Option<&str>) -> Result<Vec<LocalAsset>, Str
         ));
     }
     let mut seen_names = BTreeSet::new();
+    let mut seen_env_vars: BTreeMap<String, &str> = BTreeMap::new();
     let mut seen_mounts: Vec<(&str, &str)> = Vec::with_capacity(parsed.len());
     for asset in &parsed {
         if !is_valid_asset_name(&asset.name) {
@@ -369,6 +386,14 @@ pub fn parse_local_assets_json(raw: Option<&str>) -> Result<Vec<LocalAsset>, Str
                 asset.name
             ));
         }
+        let env_var = local_asset_env_var_name(&asset.name);
+        if let Some(&prev_name) = seen_env_vars.get(&env_var) {
+            return Err(format!(
+                "GIZLET_LOCAL_ASSETS_JSON assets {:?} and {:?} collide on environment variable {}",
+                prev_name, asset.name, env_var
+            ));
+        }
+        seen_env_vars.insert(env_var, asset.name.as_str());
         validate_local_asset_mount(&asset.mount, asset.kind)
             .map_err(|e| format!("GIZLET_LOCAL_ASSETS_JSON asset {:?}: {e}", asset.name))?;
         validate_local_asset_path(&asset.path)
@@ -909,6 +934,22 @@ cd "$GAMEDIR"
             assert!(
                 !mounts_overlap(m1, m2),
                 "expected ({m1:?}, {m2:?}) NOT to overlap"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_normalized_env_var_name_collisions() {
+        for (a, b) in [("zh-patch", "zh_patch"), ("zh.patch", "zh-patch")] {
+            let json = serde_json::json!([
+                {"name": a, "kind": "dir", "mount": "patches/a", "path": "/media/tf2/a"},
+                {"name": b, "kind": "dir", "mount": "patches/b", "path": "/media/tf2/b"}
+            ])
+            .to_string();
+            let err = parse_local_assets_json(Some(&json)).unwrap_err();
+            assert!(
+                err.contains("GIZLET_ASSET_ZH_PATCH_PATH"),
+                "expected env var collision error for ({a:?}, {b:?}), got: {err}"
             );
         }
     }
