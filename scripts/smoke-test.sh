@@ -20,7 +20,11 @@ gzl=$(readlink -f -- "$1")
 work=$(mktemp -d)
 created_profiles_dir=0
 created_profile_marker=0
+created_pipewire_dir=0
 cleanup() {
+    if [ "$created_pipewire_dir" -eq 1 ]; then
+        rm -rf /run/pipewire 2>/dev/null || true
+    fi
     if [ "$created_profile_marker" -eq 1 ]; then
         rm -f /data/profiles/.pm_smoke_keep
     fi
@@ -209,6 +213,10 @@ set -eu
 [ "$(pwd)" = "$GAMEDIR" ] || { echo "bad pwd=$(pwd)" >&2; exit 1; }
 [ -x /lib/ld-linux-aarch64.so.1 ] || { echo "missing /lib/ld-linux-aarch64.so.1" >&2; exit 1; }
 [ -d /data/device/runtime/1/lib ] || { echo "missing /data/device/runtime/1/lib" >&2; exit 1; }
+[ "$PIPEWIRE_RUNTIME_DIR" = "/run/pipewire" ] || { echo "bad PIPEWIRE_RUNTIME_DIR=$PIPEWIRE_RUNTIME_DIR" >&2; exit 1; }
+[ "$PIPEWIRE_CONFIG_DIR" = "/data/device/runtime/1/share/pipewire" ] || { echo "bad PIPEWIRE_CONFIG_DIR=$PIPEWIRE_CONFIG_DIR" >&2; exit 1; }
+[ "$PIPEWIRE_MODULE_DIR" = "/data/device/runtime/1/lib/pipewire-0.3" ] || { echo "bad PIPEWIRE_MODULE_DIR=$PIPEWIRE_MODULE_DIR" >&2; exit 1; }
+[ "$SPA_PLUGIN_DIR" = "/data/device/runtime/1/lib/spa-0.2" ] || { echo "bad SPA_PLUGIN_DIR=$SPA_PLUGIN_DIR" >&2; exit 1; }
 
 source "$controlfolder/control.txt"
 [ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"
@@ -1145,5 +1153,68 @@ step "Smoke test GIZLET_UINPUT_SOCK forwarding + gptokeyb2 under UID 20001 + NoN
 
 step "Smoke test GIZLET_LOCAL_ASSETS_JSON (root lowerdir, nested OverlayFS, RO file bind mount)"
 "$project/scripts/local-assets-test.sh" "$pkg/bin/pm" "$pkg/runtime.sqfs" "$rt1"
+
+step "Smoke test optional /run/pipewire read-only bind mount"
+if [ ! -e /run/pipewire ]; then
+    pw_port=$work/pw_port
+    pw_save_absent=$work/pw_save_absent
+    pw_save_present=$work/pw_save_present
+    mkdir -p "$pw_port" "$pw_save_absent" "$pw_save_present"
+    cat > "$pw_port/pw_check.sh" <<'EOF'
+#!/bin/bash
+set -eu
+{
+    printf 'PIPEWIRE_RUNTIME_DIR=%s\n' "${PIPEWIRE_RUNTIME_DIR:-}"
+    printf 'PIPEWIRE_CONFIG_DIR=%s\n' "${PIPEWIRE_CONFIG_DIR:-}"
+    printf 'PIPEWIRE_MODULE_DIR=%s\n' "${PIPEWIRE_MODULE_DIR:-}"
+    printf 'SPA_PLUGIN_DIR=%s\n' "${SPA_PLUGIN_DIR:-}"
+    if [ -d /run/pipewire ]; then
+        printf 'PW_DIR=1\n'
+        [ -f /run/pipewire/probe-marker ] && printf 'PW_MARKER=1\n' || printf 'PW_MARKER=0\n'
+        if ( : > /run/pipewire/write-test ) 2>/dev/null; then
+            printf 'PW_WRITABLE=1\n'
+        else
+            printf 'PW_WRITABLE=0\n'
+        fi
+        while read -r _ _ _ _ mp opts _rest; do
+            if [ "$mp" = "/run/pipewire" ]; then
+                printf 'PW_OPTS=%s\n' "$opts"
+            fi
+        done < /proc/self/mountinfo
+    else
+        printf 'PW_DIR=0\n'
+    fi
+} > "$GIZLET_SAVE_DIR/pw_probe.txt"
+EOF
+    chmod 0755 "$pw_port/pw_check.sh"
+    chmod -R a-w "$pw_port"
+
+    GIZLET_APP_ID="io.gizlet.pw_absent" \
+        GIZLET_RUNTIME_1="$rt1" \
+        GIZLET_RUNNER_ROOT="$rootfs" \
+        "$pkg/bin/pm" run --dir="$pw_port" --entry="pw_check.sh" --save="$pw_save_absent"
+    grep -Fxq 'PW_DIR=0' "$pw_save_absent/pw_probe.txt" || fail "expected /run/pipewire absent when host lacks it"
+
+    mkdir -p /run/pipewire
+    chmod 0755 /run/pipewire
+    created_pipewire_dir=1
+    printf 'ok\n' > /run/pipewire/probe-marker
+    GIZLET_APP_ID="io.gizlet.pw_present" \
+        GIZLET_RUNTIME_1="$rt1" \
+        GIZLET_RUNNER_ROOT="$rootfs" \
+        "$pkg/bin/pm" run --dir="$pw_port" --entry="pw_check.sh" --save="$pw_save_present"
+    grep -Fxq 'PW_DIR=1' "$pw_save_present/pw_probe.txt" || fail "expected /run/pipewire mounted when host has it"
+    grep -Fxq 'PW_MARKER=1' "$pw_save_present/pw_probe.txt" || fail "host /run/pipewire marker missing in pm container"
+    grep -Fxq 'PW_WRITABLE=0' "$pw_save_present/pw_probe.txt" || fail "/run/pipewire unexpectedly writable in pm container"
+    pw_opts=$(awk -F= '$1 == "PW_OPTS" { print $2 }' "$pw_save_present/pw_probe.txt" | tail -n 1)
+    for flag in ro nosuid nodev noexec; do
+        case ",$pw_opts," in
+            *",$flag,"*) ;;
+            *) fail "/run/pipewire mount missing $flag (got: $pw_opts)" ;;
+        esac
+    done
+    rm -rf /run/pipewire
+    created_pipewire_dir=0
+fi
 
 echo "smoke-test.sh: all checks passed"

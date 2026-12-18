@@ -1522,6 +1522,14 @@ mod linux {
             in_userns,
         )?;
         bind_optional_dir(
+            Path::new("/run/pipewire"),
+            &staging_root.join("run/pipewire"),
+            true,
+            true,
+            libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
+            in_userns,
+        )?;
+        bind_optional_dir(
             Path::new("/data/profiles"),
             &staging_root.join("data/profiles"),
             false,

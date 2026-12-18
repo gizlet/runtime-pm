@@ -271,6 +271,19 @@ pub fn build_container_env(
         "ALSA_CONFIG_PATH".into(),
         format!("{CONTAINER_RUNTIME_1}/share/alsa/alsa.conf"),
     );
+    env.insert("PIPEWIRE_RUNTIME_DIR".into(), "/run/pipewire".into());
+    env.insert(
+        "PIPEWIRE_CONFIG_DIR".into(),
+        format!("{CONTAINER_RUNTIME_1}/share/pipewire"),
+    );
+    env.insert(
+        "PIPEWIRE_MODULE_DIR".into(),
+        format!("{CONTAINER_RUNTIME_1}/lib/pipewire-0.3"),
+    );
+    env.insert(
+        "SPA_PLUGIN_DIR".into(),
+        format!("{CONTAINER_RUNTIME_1}/lib/spa-0.2"),
+    );
     env.insert(
         "GIO_MODULE_DIR".into(),
         format!("{CONTAINER_RUNTIME_1}/lib/gio/modules"),
@@ -566,6 +579,27 @@ mod tests {
         assert_eq!(
             env.get("GIZLET_RUNTIME_1").unwrap(),
             "/data/device/runtime/1"
+        );
+        assert_eq!(
+            env.get("ALSA_CONFIG_DIR").unwrap(),
+            "/data/device/runtime/1/share/alsa"
+        );
+        assert_eq!(
+            env.get("ALSA_CONFIG_PATH").unwrap(),
+            "/data/device/runtime/1/share/alsa/alsa.conf"
+        );
+        assert_eq!(env.get("PIPEWIRE_RUNTIME_DIR").unwrap(), "/run/pipewire");
+        assert_eq!(
+            env.get("PIPEWIRE_CONFIG_DIR").unwrap(),
+            "/data/device/runtime/1/share/pipewire"
+        );
+        assert_eq!(
+            env.get("PIPEWIRE_MODULE_DIR").unwrap(),
+            "/data/device/runtime/1/lib/pipewire-0.3"
+        );
+        assert_eq!(
+            env.get("SPA_PLUGIN_DIR").unwrap(),
+            "/data/device/runtime/1/lib/spa-0.2"
         );
         assert_eq!(
             env.get("GIZLET_FONT_DIR").unwrap(),
