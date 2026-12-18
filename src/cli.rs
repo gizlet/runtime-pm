@@ -4,7 +4,10 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
-pub const DEFAULT_RUNTIME_1: &str = "/data/device/runtime/1";
+pub const STORAGE_V2_RUNTIME_1: &str = "/var/lib/gizlet/device/runtime/1";
+pub const LEGACY_RUNTIME_1: &str = "/data/device/runtime/1";
+pub const DEFAULT_RUNTIME_1: &str = STORAGE_V2_RUNTIME_1;
+pub const RUNTIME_1_FALLBACKS: &[&str] = &[STORAGE_V2_RUNTIME_1, LEGACY_RUNTIME_1];
 pub const MAX_LOCAL_ASSETS: usize = 8;
 
 pub const USAGE: &str = "\
@@ -418,11 +421,46 @@ fn non_empty_env(map: &HashMap<String, String>, key: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+/// Resolves the host Runtime 1 directory from an explicit `GIZLET_RUNTIME_1` value (highest
+/// priority) or by probing `candidates` in order — preferring a candidate containing
+/// `lib/ld-linux-aarch64.so.1`, then any existing candidate directory, and finally falling back
+/// to the first candidate (or `DEFAULT_RUNTIME_1`).
+pub fn resolve_runtime_1_from_candidates<P: AsRef<Path>>(
+    env_value: Option<String>,
+    candidates: &[P],
+) -> PathBuf {
+    if let Some(val) = env_value {
+        return PathBuf::from(val);
+    }
+    for cand in candidates {
+        let p = cand.as_ref();
+        if p.join("lib/ld-linux-aarch64.so.1").is_file() {
+            return p.to_path_buf();
+        }
+    }
+    for cand in candidates {
+        let p = cand.as_ref();
+        if p.is_dir() {
+            return p.to_path_buf();
+        }
+    }
+    candidates
+        .first()
+        .map(|p| p.as_ref().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_RUNTIME_1))
+}
+
+/// Resolves the default host Runtime 1 directory by probing `/var/lib/gizlet/device/runtime/1`
+/// first and falling back to `/data/device/runtime/1`.
+pub fn resolve_default_runtime_1() -> PathBuf {
+    resolve_runtime_1_from_candidates(None, RUNTIME_1_FALLBACKS)
+}
+
 /// Reads environment configuration from a key-value map (testable without process env mutation).
 pub fn env_config_from_map(map: &HashMap<String, String>) -> Result<EnvConfig, String> {
     let runtime_1 = non_empty_env(map, "GIZLET_RUNTIME_1")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_RUNTIME_1));
+        .unwrap_or_else(resolve_default_runtime_1);
     let runtimes = parse_runtimes_json(map.get("GIZLET_RUNTIMES_JSON").map(String::as_str))?;
     let local_assets =
         parse_local_assets_json(map.get("GIZLET_LOCAL_ASSETS_JSON").map(String::as_str))?;
@@ -555,7 +593,7 @@ mod tests {
                 assert_eq!(cfg.save, PathBuf::from("/data/saves/celeste"));
                 assert_eq!(cfg.game_name, "celeste");
                 assert_eq!(cfg.args, s(&["--windowed", "level1"]));
-                assert_eq!(cfg.env.runtime_1, PathBuf::from(DEFAULT_RUNTIME_1));
+                assert_eq!(cfg.env.runtime_1, resolve_default_runtime_1());
             }
             other => panic!("expected Run, got {other:?}"),
         }
@@ -952,5 +990,63 @@ cd "$GAMEDIR"
                 "expected env var collision error for ({a:?}, {b:?}), got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn runtime_1_discovery_prefers_env_then_storage_v2_then_legacy() {
+        let root = std::env::temp_dir().join(format!(
+            "pm-rt1-probe-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let v2_rt1 = root.join("var/lib/gizlet/device/runtime/1");
+        let legacy_rt1 = root.join("data/device/runtime/1");
+        let cands = [v2_rt1.as_path(), legacy_rt1.as_path()];
+
+        // 1. Explicit GIZLET_RUNTIME_1 always wins even when candidates do not exist.
+        assert_eq!(
+            resolve_runtime_1_from_candidates(Some("/run/gizlet-ota-runtime".into()), &cands),
+            PathBuf::from("/run/gizlet-ota-runtime")
+        );
+
+        // 2. When neither candidate exists, fall back to the first (storage-v2) candidate.
+        assert_eq!(resolve_runtime_1_from_candidates(None, &cands), v2_rt1);
+        assert_eq!(
+            RUNTIME_1_FALLBACKS,
+            &[STORAGE_V2_RUNTIME_1, LEGACY_RUNTIME_1]
+        );
+        assert_eq!(DEFAULT_RUNTIME_1, "/var/lib/gizlet/device/runtime/1");
+
+        // 3. Legacy-only host: falls back to /data/device/runtime/1.
+        std::fs::create_dir_all(legacy_rt1.join("lib")).unwrap();
+        std::fs::write(legacy_rt1.join("lib/ld-linux-aarch64.so.1"), b"elf").unwrap();
+        assert_eq!(resolve_runtime_1_from_candidates(None, &cands), legacy_rt1);
+
+        // 4. Empty storage-v2 stub directory does not shadow a populated legacy Runtime 1.
+        std::fs::create_dir_all(&v2_rt1).unwrap();
+        assert_eq!(resolve_runtime_1_from_candidates(None, &cands), legacy_rt1);
+
+        // 5. Populated storage-v2 Runtime 1 takes precedence over legacy.
+        std::fs::create_dir_all(v2_rt1.join("lib")).unwrap();
+        std::fs::write(v2_rt1.join("lib/ld-linux-aarch64.so.1"), b"elf").unwrap();
+        assert_eq!(resolve_runtime_1_from_candidates(None, &cands), v2_rt1);
+
+        // 6. Explicit GIZLET_RUNTIME_1 still overrides populated storage-v2 and legacy paths.
+        assert_eq!(
+            resolve_runtime_1_from_candidates(Some("/custom/runtime/1".into()), &cands),
+            PathBuf::from("/custom/runtime/1")
+        );
+
+        // 7. Blank GIZLET_RUNTIME_1 in env falls back to default probing.
+        let mut map = HashMap::new();
+        map.insert("GIZLET_RUNTIME_1".into(), "   ".into());
+        let env = env_config_from_map(&map).unwrap();
+        assert_eq!(env.runtime_1, resolve_default_runtime_1());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

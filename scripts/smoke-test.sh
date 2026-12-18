@@ -97,9 +97,13 @@ for req in \
     opt/tools/PortMaster/pm_platform_helper opt/tools/PortMaster/pm_finish \
     opt/tools/PortMaster/pm_message opt/tools/PortMaster/harbourmaster \
     opt/tools/PortMaster/gptokeyb2 opt/tools/PortMaster/libinterpose.aarch64.so \
-    usr/lib/gl4es/libGL.so.1 usr/lib/libpm_cow.so; do
+    usr/lib/gl4es/libGL.so.1 usr/lib/libpm_cow.so \
+    data/profiles data/device/runtime/1 data/device/launcher-releases data/device/ota \
+    var/tmp var/lib/gizlet; do
     [ -e "$rootfs/$req" ] || fail "missing $req in runtime.sqfs"
 done
+[ -L "$rootfs/var/lib/gizlet" ] || fail "var/lib/gizlet must be a symlink in runtime.sqfs"
+[ "$(readlink "$rootfs/var/lib/gizlet")" = "../../data" ] || fail "unexpected var/lib/gizlet symlink target"
 
 step "Load Runtime 1 fixture from Debian $DEBIAN_SUITE ($DEBIAN_SNAPSHOT) and verify ELF linking"
 rt1_raw=$work/rt1_raw
@@ -213,6 +217,12 @@ set -eu
 [ "$(pwd)" = "$GAMEDIR" ] || { echo "bad pwd=$(pwd)" >&2; exit 1; }
 [ -x /lib/ld-linux-aarch64.so.1 ] || { echo "missing /lib/ld-linux-aarch64.so.1" >&2; exit 1; }
 [ -d /data/device/runtime/1/lib ] || { echo "missing /data/device/runtime/1/lib" >&2; exit 1; }
+[ -L /var/lib/gizlet ] || { echo "missing /var/lib/gizlet symlink" >&2; exit 1; }
+[ -d /var/lib/gizlet/device/runtime/1/lib ] || { echo "missing /var/lib/gizlet/device/runtime/1/lib" >&2; exit 1; }
+[ -d /var/lib/gizlet/device/launcher-releases ] || { echo "missing /var/lib/gizlet/device/launcher-releases" >&2; exit 1; }
+[ -d /var/lib/gizlet/device/ota ] || { echo "missing /var/lib/gizlet/device/ota" >&2; exit 1; }
+[ -d /var/lib/gizlet/profiles ] || { echo "missing /var/lib/gizlet/profiles" >&2; exit 1; }
+[ -d /var/tmp ] && [ -w /var/tmp ] || { echo "/var/tmp missing or not writable" >&2; exit 1; }
 [ "$PIPEWIRE_RUNTIME_DIR" = "/run/pipewire" ] || { echo "bad PIPEWIRE_RUNTIME_DIR=$PIPEWIRE_RUNTIME_DIR" >&2; exit 1; }
 [ "$PIPEWIRE_CONFIG_DIR" = "/data/device/runtime/1/share/pipewire" ] || { echo "bad PIPEWIRE_CONFIG_DIR=$PIPEWIRE_CONFIG_DIR" >&2; exit 1; }
 [ "$PIPEWIRE_MODULE_DIR" = "/data/device/runtime/1/lib/pipewire-0.3" ] || { echo "bad PIPEWIRE_MODULE_DIR=$PIPEWIRE_MODULE_DIR" >&2; exit 1; }
