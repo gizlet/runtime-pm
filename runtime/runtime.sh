@@ -134,7 +134,7 @@ EOF
 
 # Mount points & empty placeholder files for container bind mounts.
 mkdir -p "$runtime/dev" "$runtime/proc" "$runtime/sys" "$runtime/tmp" "$runtime/var/tmp" \
-    "$runtime/run" "$runtime/run/udev" "$runtime/run/pm/runtimes" \
+    "$runtime/run" "$runtime/run/udev" "$runtime/run/pipewire" "$runtime/run/pm/runtimes" \
     "$runtime/home" "$runtime/media" "$runtime/mnt" \
     "$runtime/data/profiles" "$runtime/data/device/runtime/1" "$runtime/data/device/launcher-releases" \
     "$runtime/usr/lib/gizlet" "$runtime/pm/ports" "$runtime/pm/save"
