@@ -19,8 +19,8 @@ mod linux {
         build_overlay_options, collect_mount_subtree, container_entry, container_gamedir,
         find_root_local_dir, format_id_map, host_entry_candidates, is_image_mount_name,
         is_initial_uid_map, local_asset_overlay_dirs, local_asset_ro_view_container,
-        plan_host_socket_binds, plan_socket_bind_mount, VfsMountFlags, CONTAINER_COW_PRELOAD,
-        CONTAINER_PM_LIBS_DIR, CONTAINER_RUNTIMES_DIR, CONTAINER_RUNTIME_1,
+        plan_host_socket_binds, plan_socket_bind_mount, plan_storage_bind_mounts, VfsMountFlags,
+        CONTAINER_COW_PRELOAD, CONTAINER_PM_LIBS_DIR, CONTAINER_RUNTIMES_DIR, CONTAINER_RUNTIME_1,
     };
     use std::collections::BTreeSet;
     use std::ffi::CString;
@@ -1529,14 +1529,16 @@ mod linux {
             libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
             in_userns,
         )?;
-        bind_optional_dir(
-            Path::new("/data/profiles"),
-            &staging_root.join("data/profiles"),
-            false,
-            true,
-            0,
-            in_userns,
-        )?;
+        for mount in plan_storage_bind_mounts(staging_root) {
+            bind_optional_dir(
+                &mount.host_path,
+                &mount.container_target,
+                mount.read_only,
+                true,
+                0,
+                in_userns,
+            )?;
+        }
         bind_optional_dir(
             Path::new("/media"),
             &staging_root.join("media"),
@@ -1611,14 +1613,6 @@ mod linux {
         bind_optional_dir(
             Path::new("/usr/lib/gizlet"),
             &staging_root.join("usr/lib/gizlet"),
-            true,
-            true,
-            0,
-            in_userns,
-        )?;
-        bind_optional_dir(
-            Path::new("/data/device/launcher-releases"),
-            &staging_root.join("data/device/launcher-releases"),
             true,
             true,
             0,

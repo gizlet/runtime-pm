@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const CONTAINER_RUNTIME_1: &str = "/data/device/runtime/1";
+pub const HOST_STORAGE_V2_ROOT: &str = "/var/lib/gizlet";
+pub const HOST_STORAGE_V1_ROOT: &str = "/data";
 pub const CONTAINER_CONTROLFOLDER: &str = "/opt/tools/PortMaster";
 pub const CONTAINER_RUNTIMES_DIR: &str = "/run/pm/runtimes";
 pub const CONTAINER_LOCAL_ASSETS_DIR: &str = "/run/pm/local-assets";
@@ -345,6 +347,62 @@ pub fn build_container_env(
             .unwrap_or_else(|| "alsa".into()),
     );
     env
+}
+
+/// Planned optional bind mount from a host storage directory (probing storage-v2
+/// `/var/lib/gizlet/...` first and falling back to legacy `/data/...`) into the
+/// container staging root under `data/...` (also reachable via `/var/lib/gizlet -> ../../data`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorageBindMount {
+    pub host_path: PathBuf,
+    pub container_target: PathBuf,
+    pub read_only: bool,
+}
+
+/// Returns the first path in `candidates` that exists as a directory.
+pub fn first_existing_dir<P: AsRef<Path>>(candidates: &[P]) -> Option<PathBuf> {
+    candidates
+        .iter()
+        .map(AsRef::as_ref)
+        .find(|p| p.is_dir())
+        .map(Path::to_path_buf)
+}
+
+/// Plans optional host-to-container storage bind mounts using `storage_v2_root` first and
+/// falling back to `legacy_root` when a subdirectory only exists there.
+pub fn plan_storage_bind_mounts_with_roots(
+    storage_v2_root: &Path,
+    legacy_root: &Path,
+    staging_root: &Path,
+) -> Vec<StorageBindMount> {
+    const SPECS: &[(&str, bool)] = &[
+        ("profiles", false),
+        ("device/launcher-releases", true),
+        ("device/ota", true),
+    ];
+    let mut mounts = Vec::new();
+    for &(rel, read_only) in SPECS {
+        let v2 = storage_v2_root.join(rel);
+        let v1 = legacy_root.join(rel);
+        if let Some(host_path) = first_existing_dir(&[v2, v1]) {
+            mounts.push(StorageBindMount {
+                host_path,
+                container_target: staging_root.join("data").join(rel),
+                read_only,
+            });
+        }
+    }
+    mounts
+}
+
+/// Plans optional host-to-container storage bind mounts using the standard Gizlet OS
+/// roots (`/var/lib/gizlet` preferred over `/data`).
+pub fn plan_storage_bind_mounts(staging_root: &Path) -> Vec<StorageBindMount> {
+    plan_storage_bind_mounts_with_roots(
+        Path::new(HOST_STORAGE_V2_ROOT),
+        Path::new(HOST_STORAGE_V1_ROOT),
+        staging_root,
+    )
 }
 
 /// Planned bind mount of a host Unix socket at the matching path inside the container.
@@ -908,6 +966,167 @@ mod tests {
                 PathBuf::from("/data/apps/shell/port.sh"),
                 PathBuf::from("/media/tf2/ports/gtasa_zh/port.sh"),
             ]
+        );
+    }
+
+    #[test]
+    fn storage_v2_bind_mount_plan_prefers_var_lib_gizlet_and_falls_back_to_data() {
+        let root = std::env::temp_dir().join(format!(
+            "pm-storage-v2-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let v2_root = root.join("host/var/lib/gizlet");
+        let v1_root = root.join("host/data");
+        let staging = root.join("staging/root");
+
+        // Neither host storage root exists yet -> empty mount plan.
+        assert!(plan_storage_bind_mounts_with_roots(&v2_root, &v1_root, &staging).is_empty());
+
+        // Legacy 3-partition host (only /data/{profiles,device/launcher-releases}).
+        std::fs::create_dir_all(v1_root.join("profiles")).unwrap();
+        std::fs::create_dir_all(v1_root.join("device/launcher-releases")).unwrap();
+        let legacy_plan = plan_storage_bind_mounts_with_roots(&v2_root, &v1_root, &staging);
+        assert_eq!(
+            legacy_plan,
+            vec![
+                StorageBindMount {
+                    host_path: v1_root.join("profiles"),
+                    container_target: staging.join("data/profiles"),
+                    read_only: false,
+                },
+                StorageBindMount {
+                    host_path: v1_root.join("device/launcher-releases"),
+                    container_target: staging.join("data/device/launcher-releases"),
+                    read_only: true,
+                },
+            ]
+        );
+
+        // Storage-v2 host (/var/lib/gizlet/{profiles,device/launcher-releases,device/ota})
+        // takes precedence over /data even when both paths exist.
+        std::fs::create_dir_all(v2_root.join("profiles")).unwrap();
+        std::fs::create_dir_all(v2_root.join("device/launcher-releases")).unwrap();
+        std::fs::create_dir_all(v2_root.join("device/ota")).unwrap();
+        let v2_plan = plan_storage_bind_mounts_with_roots(&v2_root, &v1_root, &staging);
+        assert_eq!(
+            v2_plan,
+            vec![
+                StorageBindMount {
+                    host_path: v2_root.join("profiles"),
+                    container_target: staging.join("data/profiles"),
+                    read_only: false,
+                },
+                StorageBindMount {
+                    host_path: v2_root.join("device/launcher-releases"),
+                    container_target: staging.join("data/device/launcher-releases"),
+                    read_only: true,
+                },
+                StorageBindMount {
+                    host_path: v2_root.join("device/ota"),
+                    container_target: staging.join("data/device/ota"),
+                    read_only: true,
+                },
+            ]
+        );
+
+        // Verify container rootfs symlink (/var/lib/gizlet -> ../../data) resolves all storage
+        // paths cleanly inside staging without conflicting with /var/tmp.
+        std::fs::create_dir_all(staging.join("var/tmp")).unwrap();
+        std::fs::create_dir_all(staging.join("var/lib")).unwrap();
+        for rel in [
+            "data/profiles",
+            "data/device/runtime/1",
+            "data/device/launcher-releases",
+            "data/device/ota",
+        ] {
+            std::fs::create_dir_all(staging.join(rel)).unwrap();
+        }
+        std::os::unix::fs::symlink("../../data", staging.join("var/lib/gizlet")).unwrap();
+
+        let canon_data = std::fs::canonicalize(staging.join("data")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(staging.join("var/lib/gizlet")).unwrap(),
+            canon_data
+        );
+        for rel in [
+            "profiles",
+            "device/runtime/1",
+            "device/launcher-releases",
+            "device/ota",
+        ] {
+            assert_eq!(
+                std::fs::canonicalize(staging.join("var/lib/gizlet").join(rel)).unwrap(),
+                canon_data.join(rel)
+            );
+        }
+        assert!(staging.join("var/tmp").is_dir());
+        assert!(!staging
+            .join("var/tmp")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn container_env_works_with_storage_v2_tf1_and_var_lib_gizlet_paths() {
+        let mut map = HashMap::new();
+        map.insert("GIZLET_APP_ID".into(), "io.gizlet.pm-gta-sa".into());
+        map.insert(
+            "GIZLET_APP_DIR".into(),
+            "/media/tf1/apps/io.gizlet.pm-gta-sa".into(),
+        );
+        map.insert(
+            "GIZLET_SAVE_DIR".into(),
+            "/var/lib/gizlet/profiles/default/apps/io.gizlet.pm-gta-sa".into(),
+        );
+        map.insert(
+            "GIZLET_RUNTIME_1".into(),
+            "/var/lib/gizlet/device/runtime/1".into(),
+        );
+        map.insert(
+            "GIZLET_LOCAL_ASSETS_JSON".into(),
+            r#"[{"name":"gamedata","kind":"dir","mount":"","path":"/media/tf1/ports/gtasa"}]"#
+                .into(),
+        );
+        let env_cfg = env_config_from_map(&map).unwrap();
+        let Command::Run(cfg) = parse_args(
+            &[
+                "run".into(),
+                "--dir=/run/gizlet/mnt/io.gizlet.pm-gta-sa/payload".into(),
+                "--entry=port.sh".into(),
+            ],
+            env_cfg,
+        )
+        .unwrap() else {
+            panic!("expected Run");
+        };
+
+        assert_eq!(
+            cfg.save,
+            PathBuf::from("/var/lib/gizlet/profiles/default/apps/io.gizlet.pm-gta-sa")
+        );
+        assert_eq!(
+            cfg.env.runtime_1,
+            PathBuf::from("/var/lib/gizlet/device/runtime/1")
+        );
+        let env = build_container_env(&cfg, true, false, true);
+        assert_eq!(
+            env.get("GIZLET_APP_DIR").unwrap(),
+            "/media/tf1/apps/io.gizlet.pm-gta-sa"
+        );
+        assert_eq!(env.get("GIZLET_SAVE_DIR").unwrap(), "/pm/save");
+        assert_eq!(env.get("GIZLET_RUNTIME_1").unwrap(), CONTAINER_RUNTIME_1);
+        assert_eq!(
+            env.get("GIZLET_ASSET_GAMEDATA_PATH").unwrap(),
+            "/pm/ports/io.gizlet.pm-gta-sa"
         );
     }
 }

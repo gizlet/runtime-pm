@@ -32,14 +32,19 @@ for _os_file in /etc/os-release /usr/lib/os-release; do
     fi
 done
 
+_pm_rt1="${GIZLET_RUNTIME_1:-/data/device/runtime/1}"
+if [ ! -d "$_pm_rt1" ] && [ -d /var/lib/gizlet/device/runtime/1 ]; then
+    _pm_rt1="/var/lib/gizlet/device/runtime/1"
+fi
+
 # glibc version from Runtime 1 or getconf
 export CFW_GLIBC="Unknown"
 if command -v getconf >/dev/null 2>&1; then
     _gver="$(getconf GNU_LIBC_VERSION 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
     [ -n "$_gver" ] && export CFW_GLIBC="${_gver//./}"
 fi
-if [ "$CFW_GLIBC" = "Unknown" ] && [ -f /data/device/runtime/1/lib/libc.so.6 ]; then
-    _gver="$("/data/device/runtime/1/lib/libc.so.6" 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
+if [ "$CFW_GLIBC" = "Unknown" ] && [ -f "$_pm_rt1/lib/libc.so.6" ]; then
+    _gver="$("$_pm_rt1/lib/libc.so.6" 2>/dev/null | head -n1 | grep -oE '[0-9]+\.[0-9]+' | head -n1 || true)"
     [ -n "$_gver" ] && export CFW_GLIBC="${_gver//./}"
 fi
 
@@ -111,7 +116,7 @@ export GPU_DRIVER_VERSION="Unknown"
 if [ -e /sys/class/drm/renderD128/device/driver ]; then
     _drv="$(readlink -f /sys/class/drm/renderD128/device/driver 2>/dev/null || true)"
     [ -n "$_drv" ] && export GPU_DRIVER="${_drv##*/}"
-elif [ -e /data/device/runtime/1/lib/dri/panfrost_dri.so ]; then
+elif [ -e "$_pm_rt1/lib/dri/panfrost_dri.so" ]; then
     export GPU_DRIVER="panfrost"
 fi
 
@@ -177,8 +182,8 @@ fi
 export param_device="${param_device:-r36s}"
 
 _caps="aarch64 opengl gles ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT} ${ASPECT_X}:${ASPECT_Y} analog_0 analog_1 analog_2 1gb restore"
-if [ -e /data/device/runtime/1/share/vulkan/icd.d/panfrost_icd.json ] || \
-   [ -e /data/device/runtime/1/share/vulkan/icd.d/lvp_icd.json ]; then
+if [ -e "$_pm_rt1/share/vulkan/icd.d/panfrost_icd.json" ] || \
+   [ -e "$_pm_rt1/share/vulkan/icd.d/lvp_icd.json" ]; then
     _caps="$_caps vulkan"
 fi
 if [ "$DISPLAY_WIDTH" -ge 960 ] || [ "$DISPLAY_HEIGHT" -ge 720 ]; then
