@@ -33,10 +33,28 @@ GIZLET_INPUT_VERSION=1
 }
 
 _pm_apply_gizlet_input() {
-    local resolved="" parsed="" line=""
+    local resolved="" parsed="" line="" cfg_vpad_crc="" cfg_vpad_zero="" cfg_r36s=""
     if resolved="$(_pm_resolve_input_sh)"; then
         parsed="$(printf '%s\n' "$resolved" | LC_ALL=C awk '
 BEGIN {
+    vpos["south"]          = "b0"
+    vpos["east"]           = "b1"
+    vpos["north"]          = "b2"
+    vpos["west"]           = "b3"
+    vpos["left_shoulder"]  = "b4"
+    vpos["right_shoulder"] = "b5"
+    vpos["left_trigger"]   = "a2"
+    vpos["right_trigger"]  = "a5"
+    vpos["back"]           = "b6"
+    vpos["start"]          = "b7"
+    vpos["guide"]          = "b8"
+    vpos["left_stick"]     = "b9"
+    vpos["right_stick"]    = "b10"
+    vpos["dpad_up"]        = "h0.1"
+    vpos["dpad_down"]      = "h0.4"
+    vpos["dpad_left"]      = "h0.8"
+    vpos["dpad_right"]     = "h0.2"
+
     pos["south"]          = "b0"
     pos["east"]           = "b1"
     pos["north"]          = "b2"
@@ -87,7 +105,8 @@ END {
     swap = (has["GIZLET_SWAP_AB_RESOLVED"] && cfg["GIZLET_SWAP_AB_RESOLVED"] == "1") ? "1" : "0"
     dz_l = has["GIZLET_DEADZONE_LEFT"] ? cfg["GIZLET_DEADZONE_LEFT"] : "0.2"
     dz_r = has["GIZLET_DEADZONE_RIGHT"] ? cfg["GIZLET_DEADZONE_RIGHT"] : "0.18"
-    out = "19000000010000008811000088010000,r36s_Gamepad,"
+    vbody = ""
+    rbody = ""
     for (i = 1; i <= n; i++) {
         key = giz[i]
         raw = has[key] ? cfg[key] : def[i]
@@ -95,34 +114,56 @@ END {
         m = split(raw, parts, ",")
         for (j = 1; j <= m; j++) {
             p = parts[j]
+            if (p in vpos) {
+                ventry = sdl[i] ":" vpos[p]
+                if (!(ventry in vemitted)) {
+                    vemitted[ventry] = 1
+                    vbody = vbody ventry ","
+                }
+                break
+            }
+        }
+        for (j = 1; j <= m; j++) {
+            p = parts[j]
             if (p in pos) {
                 entry = sdl[i] ":" pos[p]
                 if (!(entry in emitted)) {
                     emitted[entry] = 1
-                    out = out entry ","
+                    rbody = rbody entry ","
                 }
                 break
             }
         }
     }
-    out = out "guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
-    printf "SWAP=%s\nDZ_L=%s\nDZ_R=%s\nCFG=%s\n", swap, dz_l, dz_r, out
+    vtail = "guide:b8,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,"
+    rtail = "guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
+    printf "SWAP=%s\nDZ_L=%s\nDZ_R=%s\n", swap, dz_l, dz_r
+    printf "CFG_VPAD_CRC=030081b85e0400008e02000010010000,Microsoft X-Box 360 pad,%s%s\n", vbody, vtail
+    printf "CFG_VPAD_ZERO=030000005e0400008e02000010010000,Microsoft X-Box 360 pad,%s%s\n", vbody, vtail
+    printf "CFG_R36S=19000000010000008811000088010000,r36s_Gamepad,%s%s\n", rbody, rtail
 }')"
         while IFS= read -r line; do
             case "$line" in
                 SWAP=*) export GIZLET_SWAP_AB_RESOLVED="${line#SWAP=}" ;;
                 DZ_L=*) export GIZLET_DEADZONE_LEFT="${line#DZ_L=}" ;;
                 DZ_R=*) export GIZLET_DEADZONE_RIGHT="${line#DZ_R=}" ;;
-                CFG=*)  sdl_controllerconfig="${line#CFG=}" ;;
+                CFG_VPAD_CRC=*)  cfg_vpad_crc="${line#CFG_VPAD_CRC=}" ;;
+                CFG_VPAD_ZERO=*) cfg_vpad_zero="${line#CFG_VPAD_ZERO=}" ;;
+                CFG_R36S=*)      cfg_r36s="${line#CFG_R36S=}" ;;
             esac
         done <<EOF
 $parsed
 EOF
+        sdl_controllerconfig="${cfg_vpad_crc}
+${cfg_vpad_zero}
+${cfg_r36s}"
     else
         export GIZLET_SWAP_AB_RESOLVED="${GIZLET_SWAP_AB_RESOLVED:-0}"
         export GIZLET_DEADZONE_LEFT="${GIZLET_DEADZONE_LEFT:-0.2}"
         export GIZLET_DEADZONE_RIGHT="${GIZLET_DEADZONE_RIGHT:-0.18}"
-        sdl_controllerconfig="19000000010000008811000088010000,r36s_Gamepad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,back:b8,start:b9,leftstick:b11,rightstick:b12,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
+        sdl_controllerconfig="030081b85e0400008e02000010010000,Microsoft X-Box 360 pad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,back:b6,start:b7,leftstick:b9,rightstick:b10,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,guide:b8,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,
+030000005e0400008e02000010010000,Microsoft X-Box 360 pad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,back:b6,start:b7,leftstick:b9,rightstick:b10,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,guide:b8,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,
+19000000010000008811000088010000,r36s_Gamepad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,back:b8,start:b9,leftstick:b11,rightstick:b12,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
     fi
 
     export sdl_controllerconfig
