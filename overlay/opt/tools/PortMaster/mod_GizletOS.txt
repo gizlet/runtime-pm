@@ -33,14 +33,17 @@ GIZLET_INPUT_VERSION=1
 }
 
 _pm_apply_gizlet_input() {
-    local resolved="" parsed="" line="" cfg_vpad_crc="" cfg_vpad_zero="" cfg_r36s=""
+    local resolved="" parsed="" line="" cfg_vpad_crc="" cfg_vpad_zero=""
     if resolved="$(_pm_resolve_input_sh)"; then
         parsed="$(printf '%s\n' "$resolved" | LC_ALL=C awk '
 BEGIN {
+    # Canonical Gizlet OS Xbox 360 virtual gamepad (gizlet-inputd, 045e:028e v0x0110)
+    # real Linux xpad wire order:
+    #   south=b0, east=b1, west=b2 (BTN_NORTH/BTN_X), north=b3 (BTN_WEST/BTN_Y)
     vpos["south"]          = "b0"
     vpos["east"]           = "b1"
-    vpos["north"]          = "b2"
-    vpos["west"]           = "b3"
+    vpos["west"]           = "b2"
+    vpos["north"]          = "b3"
     vpos["left_shoulder"]  = "b4"
     vpos["right_shoulder"] = "b5"
     vpos["left_trigger"]   = "a2"
@@ -55,29 +58,15 @@ BEGIN {
     vpos["dpad_left"]      = "h0.8"
     vpos["dpad_right"]     = "h0.2"
 
-    pos["south"]          = "b0"
-    pos["east"]           = "b1"
-    pos["north"]          = "b2"
-    pos["west"]           = "b3"
-    pos["left_shoulder"]  = "b4"
-    pos["right_shoulder"] = "b5"
-    pos["left_trigger"]   = "b6"
-    pos["right_trigger"]  = "b7"
-    pos["back"]           = "b8"
-    pos["start"]          = "b9"
-    pos["guide"]          = "b10"
-    pos["left_stick"]     = "b11"
-    pos["right_stick"]    = "b12"
-    pos["dpad_up"]        = "b13"
-    pos["dpad_down"]      = "b14"
-    pos["dpad_left"]      = "b15"
-    pos["dpad_right"]     = "b16"
-
+    # SDL GameController uses Xbox positional naming (a=South, b=East, x=West, y=North),
+    # while Gizlet logical names follow Nintendo lettering (B=South, A=East, Y=West, X=North).
+    # Map each SDL slot to its positional Gizlet counterpart so default games see standard
+    # Xbox 360 controls (a:b0,b:b1,x:b2,y:b3) while preserving any user remaps.
     n = 0
-    sdl[++n] = "a";             giz[n] = "GIZLET_GAMEPAD_A";      def[n] = "east"
-    sdl[++n] = "b";             giz[n] = "GIZLET_GAMEPAD_B";      def[n] = "south"
-    sdl[++n] = "x";             giz[n] = "GIZLET_GAMEPAD_X";      def[n] = "north"
-    sdl[++n] = "y";             giz[n] = "GIZLET_GAMEPAD_Y";      def[n] = "west"
+    sdl[++n] = "a";             giz[n] = "GIZLET_GAMEPAD_B";      def[n] = "south"
+    sdl[++n] = "b";             giz[n] = "GIZLET_GAMEPAD_A";      def[n] = "east"
+    sdl[++n] = "x";             giz[n] = "GIZLET_GAMEPAD_Y";      def[n] = "west"
+    sdl[++n] = "y";             giz[n] = "GIZLET_GAMEPAD_X";      def[n] = "north"
     sdl[++n] = "leftshoulder";  giz[n] = "GIZLET_GAMEPAD_L1";     def[n] = "left_shoulder"
     sdl[++n] = "rightshoulder"; giz[n] = "GIZLET_GAMEPAD_R1";     def[n] = "right_shoulder"
     sdl[++n] = "lefttrigger";   giz[n] = "GIZLET_GAMEPAD_L2";     def[n] = "left_trigger"
@@ -102,11 +91,18 @@ BEGIN {
     }
 }
 END {
+    from_file = (has["GIZLET_INPUT_FROM_FILE"] && cfg["GIZLET_INPUT_FROM_FILE"] == "1") ? 1 : 0
     swap = (has["GIZLET_SWAP_AB_RESOLVED"] && cfg["GIZLET_SWAP_AB_RESOLVED"] == "1") ? "1" : "0"
     dz_l = has["GIZLET_DEADZONE_LEFT"] ? cfg["GIZLET_DEADZONE_LEFT"] : "0.2"
     dz_r = has["GIZLET_DEADZONE_RIGHT"] ? cfg["GIZLET_DEADZONE_RIGHT"] : "0.18"
+    # When GIZLET_SWAP_AB=1 is active without a custom mapping file, undo the UI
+    # A/B swap so PC/Xbox ports keep standard Xbox A=South (b0) and B=East (b1).
+    if (swap == "1" && !from_file) {
+        tmp_has = has["GIZLET_GAMEPAD_A"]; tmp_val = cfg["GIZLET_GAMEPAD_A"]
+        has["GIZLET_GAMEPAD_A"] = has["GIZLET_GAMEPAD_B"]; cfg["GIZLET_GAMEPAD_A"] = cfg["GIZLET_GAMEPAD_B"]
+        has["GIZLET_GAMEPAD_B"] = tmp_has; cfg["GIZLET_GAMEPAD_B"] = tmp_val
+    }
     vbody = ""
-    rbody = ""
     for (i = 1; i <= n; i++) {
         key = giz[i]
         raw = has[key] ? cfg[key] : def[i]
@@ -123,24 +119,11 @@ END {
                 break
             }
         }
-        for (j = 1; j <= m; j++) {
-            p = parts[j]
-            if (p in pos) {
-                entry = sdl[i] ":" pos[p]
-                if (!(entry in emitted)) {
-                    emitted[entry] = 1
-                    rbody = rbody entry ","
-                }
-                break
-            }
-        }
     }
     vtail = "guide:b8,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,"
-    rtail = "guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
     printf "SWAP=%s\nDZ_L=%s\nDZ_R=%s\n", swap, dz_l, dz_r
     printf "CFG_VPAD_CRC=030081b85e0400008e02000010010000,Microsoft X-Box 360 pad,%s%s\n", vbody, vtail
     printf "CFG_VPAD_ZERO=030000005e0400008e02000010010000,Microsoft X-Box 360 pad,%s%s\n", vbody, vtail
-    printf "CFG_R36S=19000000010000008811000088010000,r36s_Gamepad,%s%s\n", rbody, rtail
 }')"
         while IFS= read -r line; do
             case "$line" in
@@ -149,21 +132,18 @@ END {
                 DZ_R=*) export GIZLET_DEADZONE_RIGHT="${line#DZ_R=}" ;;
                 CFG_VPAD_CRC=*)  cfg_vpad_crc="${line#CFG_VPAD_CRC=}" ;;
                 CFG_VPAD_ZERO=*) cfg_vpad_zero="${line#CFG_VPAD_ZERO=}" ;;
-                CFG_R36S=*)      cfg_r36s="${line#CFG_R36S=}" ;;
             esac
         done <<EOF
 $parsed
 EOF
         sdl_controllerconfig="${cfg_vpad_crc}
-${cfg_vpad_zero}
-${cfg_r36s}"
+${cfg_vpad_zero}"
     else
         export GIZLET_SWAP_AB_RESOLVED="${GIZLET_SWAP_AB_RESOLVED:-0}"
         export GIZLET_DEADZONE_LEFT="${GIZLET_DEADZONE_LEFT:-0.2}"
         export GIZLET_DEADZONE_RIGHT="${GIZLET_DEADZONE_RIGHT:-0.18}"
-        sdl_controllerconfig="030081b85e0400008e02000010010000,Microsoft X-Box 360 pad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,back:b6,start:b7,leftstick:b9,rightstick:b10,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,guide:b8,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,
-030000005e0400008e02000010010000,Microsoft X-Box 360 pad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,back:b6,start:b7,leftstick:b9,rightstick:b10,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,guide:b8,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,
-19000000010000008811000088010000,r36s_Gamepad,a:b1,b:b0,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:b6,righttrigger:b7,back:b8,start:b9,leftstick:b11,rightstick:b12,dpup:b13,dpdown:b14,dpleft:b15,dpright:b16,guide:b10,leftx:a0,lefty:a1,rightx:a2,righty:a3,platform:Linux,"
+        sdl_controllerconfig="030081b85e0400008e02000010010000,Microsoft X-Box 360 pad,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,back:b6,start:b7,leftstick:b9,rightstick:b10,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,guide:b8,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,
+030000005e0400008e02000010010000,Microsoft X-Box 360 pad,a:b0,b:b1,x:b2,y:b3,leftshoulder:b4,rightshoulder:b5,lefttrigger:a2,righttrigger:a5,back:b6,start:b7,leftstick:b9,rightstick:b10,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,guide:b8,leftx:a0,lefty:a1,rightx:a3,righty:a4,platform:Linux,"
     fi
 
     export sdl_controllerconfig

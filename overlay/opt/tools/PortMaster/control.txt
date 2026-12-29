@@ -30,7 +30,7 @@ get_controls() {
     export ANALOGSTICKS="${ANALOGSTICKS:-2}"
     export LOWRES="${LOWRES:-N}"
     export param_device="${param_device:-r36s}"
-    export DEVICE="${DEVICE:-19000000010000008811000088010000}"
+    export DEVICE="${DEVICE:-030081b85e0400008e02000010010000}"
 
     if [ -f "$controlfolder/mod_GizletOS.txt" ]; then
         source "$controlfolder/mod_GizletOS.txt"
