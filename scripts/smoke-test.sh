@@ -239,18 +239,17 @@ get_controls
 [ "$GPTOKEYB" = "/opt/tools/PortMaster/gptokeyb2" ] || { echo "bad GPTOKEYB=$GPTOKEYB" >&2; exit 1; }
 [ "$GIZLET_SWAP_AB_RESOLVED" = "1" ] || { echo "bad swap=$GIZLET_SWAP_AB_RESOLVED" >&2; exit 1; }
 case "$SDL_GAMECONTROLLERCONFIG" in
-    *"030081b85e0400008e02000010010000,Microsoft X-Box 360 pad,a:b0,b:b1,"*) ;;
+    *"030081b85e0400008e02000010010000,Microsoft X-Box 360 pad,a:b0,b:b1,x:b2,y:b3,"*) ;;
     *) echo "SDL_GAMECONTROLLERCONFIG missing canonical Xbox 360 CRC16 mapping: $SDL_GAMECONTROLLERCONFIG" >&2; exit 1 ;;
 esac
 case "$SDL_GAMECONTROLLERCONFIG" in
-    *"030000005e0400008e02000010010000,Microsoft X-Box 360 pad,a:b0,b:b1,"*) ;;
+    *"030000005e0400008e02000010010000,Microsoft X-Box 360 pad,a:b0,b:b1,x:b2,y:b3,"*) ;;
     *) echo "SDL_GAMECONTROLLERCONFIG missing canonical Xbox 360 zero-CRC mapping: $SDL_GAMECONTROLLERCONFIG" >&2; exit 1 ;;
 esac
 case "$SDL_GAMECONTROLLERCONFIG" in
-    *"19000000010000008811000088010000,r36s_Gamepad,a:b0,b:b1,"*) ;;
-    *) echo "SDL_GAMECONTROLLERCONFIG missing legacy r36s_Gamepad mapping: $SDL_GAMECONTROLLERCONFIG" >&2; exit 1 ;;
+    *"r36s_Gamepad"*) echo "unexpected legacy r36s_Gamepad in SDL_GAMECONTROLLERCONFIG: $SDL_GAMECONTROLLERCONFIG" >&2; exit 1 ;;
 esac
-grep -Fq "030081b85e0400008e02000010010000,Microsoft X-Box 360 pad,a:b0,b:b1," "$SDL_GAMECONTROLLERCONFIG_FILE" || {
+grep -Fq "030081b85e0400008e02000010010000,Microsoft X-Box 360 pad,a:b0,b:b1,x:b2,y:b3," "$SDL_GAMECONTROLLERCONFIG_FILE" || {
     echo "SDL_GAMECONTROLLERCONFIG_FILE missing canonical Xbox 360 mapping" >&2; exit 1
 }
 [ -n "$DISPLAY_WIDTH" ] && [ -n "$DISPLAY_HEIGHT" ] || { echo "missing display dims" >&2; exit 1; }
